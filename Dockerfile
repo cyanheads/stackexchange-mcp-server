@@ -129,7 +129,7 @@ ENV NODE_ENV=production
 # OCI image metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md)
 ARG APP_VERSION
 LABEL org.opencontainers.image.title="stackexchange-mcp-server"
-LABEL org.opencontainers.image.description="Search Stack Exchange questions, fetch Q&A threads as clean markdown, browse tag FAQs, look up user profiles."
+LABEL org.opencontainers.image.description="Search Stack Exchange Q&A, read threads and edits, browse FAQs, top answerers and profiles."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.version="${APP_VERSION}"
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/stackexchange-mcp-server"
