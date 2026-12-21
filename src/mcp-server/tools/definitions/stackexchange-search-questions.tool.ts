@@ -7,17 +7,12 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getStackExchangeService } from '@/services/stackexchange/stackexchange-service.js';
-import { appendClosureStats, closureFields } from '../question-closure.js';
+import { questionRow, questionStats } from '../question-stats.js';
 
 export const stackexchangeSearchQuestions = tool('stackexchange_search_questions', {
   title: 'Search Stack Exchange Questions',
   description:
-    'Search questions across a Stack Exchange site. Returns ranked questions with title, score, answer count, ' +
-    'accepted status, tags, ask and last-activity dates, and a short excerpt of the question body — not the full body. Results supply question_id values for ' +
-    'stackexchange_get_thread, which fetches the full question body and all answers. ' +
-    'Results past the pageSize cap are reachable with the `page` parameter. ' +
-    'Use the `site` parameter to target a specific community (e.g. "stackoverflow", "superuser", "unix"); ' +
-    'call stackexchange_list_sites to discover valid site values.',
+    'Search a Stack Exchange site for ranked questions with title, score, answer count, isAnswered, tags, ask and last-activity dates, and a short body excerpt. Rows include viewCount and acceptedAnswerId when available. Pass questionId to stackexchange_get_thread for the full question and paged answers. Use page to continue past pageSize and stackexchange_list_sites to discover site values such as "stackoverflow", "superuser" or "unix".',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -33,7 +28,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       .string()
       .default('stackoverflow')
       .describe(
-        'Stack Exchange site to search — the apiSiteParameter (e.g. "stackoverflow", "superuser", "serverfault") or the site\'s domain (e.g. "serverfault.com"). Blank or omitted defaults to "stackoverflow". Call stackexchange_list_sites to discover valid values.',
+        'Stack Exchange site to search — the apiSiteParameter (e.g. "stackoverflow", "superuser", "serverfault") or the site\'s domain (e.g. "serverfault.com"). Blank or omitted defaults to "stackoverflow". A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
       ),
     tags: z
       .array(z.string().describe('A single tag to filter by (e.g. "python", "async").'))
@@ -73,50 +68,21 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       .default(1)
       .describe(
         'Page of results to return, 1-based (default 1). Page 2 with pageSize 10 returns results 11–20. ' +
-          'Each page is a separate upstream call and costs one API quota unit, which matters on the keyless 300/day tier. ' +
+          'Each page costs one API quota unit on a recognized site (300/day without a key). Resolving a rejected display name adds requests. ' +
           'Without STACKEXCHANGE_API_KEY, Stack Exchange refuses any page above 25.',
       ),
   }),
   output: z.object({
     questions: z
       .array(
-        z
-          .object({
-            ...closureFields,
-            questionId: z
-              .number()
-              .int()
-              .describe('Question ID — pass to stackexchange_get_thread to fetch the full thread.'),
-            title: z.string().describe('Question title.'),
-            link: z.string().describe('Direct URL to the question.'),
-            score: z.number().int().describe('Question score (upvotes minus downvotes).'),
-            answerCount: z.number().int().describe('Total number of answers.'),
-            isAnswered: z
-              .boolean()
-              .describe(
-                'True when the question has an accepted answer or at least one positively-scored answer.',
-              ),
-            tags: z
-              .array(z.string().describe('A tag applied to this question.'))
-              .describe('Tags applied to this question.'),
+        questionRow
+          .extend({
             excerpt: z
               .string()
               .optional()
               .describe(
                 'Opening prose of the question body, trimmed to roughly 300 characters and ending in "…" when cut. ' +
                   'Code blocks and markdown structure are omitted; absent when the question body is nothing but code.',
-              ),
-            creationDate: z
-              .string()
-              .optional()
-              .describe(
-                'ISO 8601 timestamp of when the question was asked — use it to judge whether the advice is still current.',
-              ),
-            lastActivityDate: z
-              .string()
-              .optional()
-              .describe(
-                'ISO 8601 timestamp of the most recent activity on the question (edit, answer, or comment).',
               ),
           })
           .describe(
@@ -135,6 +101,10 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       ),
   }),
   enrichment: {
+    site: z
+      .string()
+      .optional()
+      .describe('Effective apiSiteParameter when a display name was resolved.'),
     quotaRemaining: z.number().describe('Remaining API quota calls for the current day.'),
     quotaMax: z
       .number()
@@ -155,6 +125,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       .describe('Present only when appliedSort differs from the requested sort; says why.'),
   },
   enrichmentTrailer: {
+    site: { label: 'Site' },
     notice: { render: (value) => (value === undefined ? '' : `> ${escapeMarkdownInline(value)}`) },
     quotaRemaining: { label: 'Quota Remaining' },
     quotaMax: { label: 'Quota Max' },
@@ -171,7 +142,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       code: JsonRpcErrorCode.ValidationError,
       when: 'The provided site value is not a valid Stack Exchange network site identifier.',
       recovery:
-        'Call stackexchange_list_sites to discover valid site apiSiteParameter values and retry.',
+        'Call stackexchange_list_sites and retry with an apiSiteParameter or domain. A display name must match exactly one main site, ignoring case and whitespace differences.',
     },
     {
       reason: 'invalid_parameter',
@@ -196,7 +167,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       code: JsonRpcErrorCode.RateLimited,
       when: 'Stack Exchange returned an IP throttle, or the backoff for this API method exceeds the remaining time.',
       recovery:
-        'Wait the retryAfter seconds shown before retrying. A method backoff applies to that method across sites. HTTP 429 and throttle_violation apply to every method.',
+        'Wait the retryAfter seconds shown before retrying. A method backoff applies to that method across sites. HTTP 429 and throttle_violation apply to every method. An IP throttle lasting hours can indicate exhausted daily quota. A registered STACKEXCHANGE_API_KEY raises the default allowance to 10,000 requests per day.',
     },
     {
       reason: 'pacer_shed',
@@ -234,12 +205,19 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
   async handler(input, ctx) {
     const svc = getStackExchangeService();
     const query = input.query.trim();
-    const site = input.site.trim() || 'stackoverflow';
     const tags = input.tags?.map((tag) => tag.trim()).filter(Boolean);
-    const { questions, quotaRemaining, quotaMax, hasMore, appliedSort } = await svc.searchQuestions(
+    const {
+      questions,
+      quotaRemaining,
+      quotaMax,
+      hasMore,
+      appliedSort,
+      siteUsed: site,
+      siteNotice,
+    } = await svc.searchQuestions(
       {
         query,
-        site,
+        site: input.site.trim() || 'stackoverflow',
         ...(tags?.length ? { tags } : {}),
         ...(input.acceptedOnly !== undefined ? { acceptedOnly: input.acceptedOnly } : {}),
         ...(input.minScore !== undefined ? { minScore: input.minScore } : {}),
@@ -253,6 +231,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
     // minScore is the only override: Stack Exchange's `min` bounds the active
     // sort field, and votes is its only score sort.
     ctx.enrich({
+      ...(siteNotice && { site }),
       quotaRemaining,
       quotaMax,
       appliedSort,
@@ -263,13 +242,18 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
         : {}),
     });
 
-    const browseNotice = !query && !tags?.length ? 'No query or tag filter was applied.' : '';
+    const browseNotice = [
+      siteNotice,
+      !query && !tags?.length ? 'No query or tag filter was applied.' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
     // Truncation and the browse notice share the same enrichment field.
     if (questions.length >= input.pageSize && hasMore) {
       ctx.enrich.truncated({
         shown: questions.length,
         cap: input.pageSize,
-        guidance: `${browseNotice ? `${browseNotice} ` : ''}Showing page ${input.page}; Stack Exchange has more results. Request page ${input.page + 1} with the same query and pageSize to continue — one API quota unit per page.`,
+        guidance: `${browseNotice ? `${browseNotice} ` : ''}Showing page ${input.page}; Stack Exchange has more results. Request page ${input.page + 1} with the same query and pageSize to continue — one API quota unit per page${siteNotice ? ` with site "${site}"` : ''}.`,
       });
     } else if (questions.length === 0) {
       const scope = query ? ` for "${query}"` : tags?.length ? ' for the tagged questions' : '';
@@ -306,16 +290,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
     const lines: string[] = [`**Page ${result.page}**\n`];
     for (const q of result.questions) {
       lines.push(`## ${escapeMarkdownInline(q.title)}`);
-      const stats = [
-        `**ID:** ${q.questionId}`,
-        `**Score:** ${q.score}`,
-        `**Answers:** ${q.answerCount}`,
-        `**Answered:** ${q.isAnswered ? 'Yes' : 'No'}`,
-      ];
-      if (q.creationDate) stats.push(`**Asked:** ${q.creationDate}`);
-      if (q.lastActivityDate) stats.push(`**Active:** ${q.lastActivityDate}`);
-      appendClosureStats(stats, q);
-      lines.push(stats.join(' | '));
+      lines.push(questionStats(q));
       lines.push(`**Tags:** ${escapeMarkdownInline(q.tags.join(', '))}`);
       lines.push(`**Link:** ${markdownLink(q.link, q.link)}`);
       if (q.excerpt) lines.push(`\n${escapeMarkdownInline(q.excerpt)}`);

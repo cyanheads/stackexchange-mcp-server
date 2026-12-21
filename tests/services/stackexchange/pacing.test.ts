@@ -168,19 +168,38 @@ describe('upstream pacing', () => {
     service.dispose();
   });
 
-  it('does not dispatch sibling requests after a terminal error', async () => {
+  it('stops before fetching answer tags when the catalog cannot resolve the profile site', async () => {
     const fetch = vi
       .spyOn(globalThis, 'fetch')
-      .mockImplementation(
+      .mockImplementationOnce(
         async () =>
           new Response(
             JSON.stringify({ error_name: 'bad_parameter', error_id: 400, error_message: 'site' }),
             { status: 400 },
           ),
-      );
+      )
+      .mockImplementationOnce(async () => response());
     await expect(
       makeService().getUser({ userId: 1, site: 'invalid' }, createMockContext()),
     ).rejects.toMatchObject({ data: { reason: 'invalid_site' } });
+    expect(fetch.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      '/2.3/users/1',
+      '/2.3/sites',
+    ]);
+  });
+
+  it('does not dispatch sibling requests after a terminal parameter error', async () => {
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () =>
+        Response.json(
+          { error_name: 'bad_parameter', error_id: 400, error_message: 'ids' },
+          { status: 400 },
+        ),
+      );
+    await expect(
+      makeService().getUser({ userId: 1, site: 'stackoverflow' }, createMockContext()),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_parameter' } });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
@@ -327,6 +346,28 @@ describe('throttle classification and deadline-checked waits', () => {
     await expect(service.getSites(createMockContext())).resolves.toMatchObject({ sites: [] });
     expect(fetch).toHaveBeenCalledTimes(2);
   });
+
+  it.each([
+    ['/posts/70974264;11227809/revisions', '/posts/123/revisions', '/questions/123'],
+    ['/tags/c%23/top-answerers/month', '/tags/c%2B%2B/top-answerers/all_time', '/tags/c%23/faq'],
+  ] as const)(
+    'shares the %s backoff across parameters but not methods',
+    async (first, same, other) => {
+      vi.useFakeTimers();
+      const fetch = stubFetch()
+        .mockImplementationOnce(async () => response(120))
+        .mockImplementation(async () => response());
+      const service = makeService();
+      const page = (path: string, site: string) =>
+        service.getPage({ path, site, pageSize: 10, page: 1 }, createMockContext());
+      await page(first, 'stackoverflow');
+      await expect(page(same, 'superuser')).rejects.toMatchObject({
+        data: { reason: 'throttled', retryAfter: 120 },
+      });
+      await expect(page(other, 'stackoverflow')).resolves.toMatchObject({ items: [] });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it('shares the answer comments window across different batches without blocking earlier thread requests', async () => {
     vi.useFakeTimers();

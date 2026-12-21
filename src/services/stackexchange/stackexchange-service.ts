@@ -4,7 +4,7 @@
  * @module services/stackexchange/stackexchange-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   configurationError,
@@ -29,7 +29,6 @@ import type {
   SeComment,
   SeError,
   SeQuestion,
-  SeSite,
   SeTopTag,
   SeUser,
   SeWrapper,
@@ -37,6 +36,8 @@ import type {
 
 const BASE_URL = 'https://api.stackexchange.com/2.3';
 const REQUEST_TIMEOUT_MS = 30_000;
+/** Bound each display-name lookup page while it occupies the only dispatch slot. */
+const SITE_RECOVERY_TIMEOUT_MS = 2_000;
 /** Limit optional long-link enrichment so a stalled body cannot monopolize dispatch. */
 const LINKED_LOOKUP_BUDGET_MS = 2_000;
 /** Leave headroom within a typical 60-second client timeout, including queue and backoff. */
@@ -57,6 +58,28 @@ const SITES_PAGE_SIZE = 100;
  * result — hitting it sets `truncated` so the caller learns the list is partial.
  */
 const MAX_SITE_PAGES = 10;
+const SITE_CACHE_TTL_MS = 60 * 60 * 1000;
+
+/** Absence of has_more cannot establish uniqueness across the network. */
+const sitePageSchema = z.object({
+  has_more: z.boolean(),
+  quota_remaining: z.number(),
+  quota_max: z.number(),
+  items: z.array(
+    z.object({
+      name: z.string().min(1),
+      api_site_parameter: z.string().min(1),
+      site_url: z.string(),
+      site_type: z.string().optional(),
+      audience: z.string().optional(),
+    }),
+  ),
+});
+
+interface SiteSelection {
+  siteNotice?: string;
+  siteUsed: string;
+}
 
 /**
  * Custom filter for /users/{id}. SE's default field set omits `answer_count`
@@ -89,13 +112,14 @@ const SE_USER_FILTER = '!fgp_FAe)vSKeMW4GBo(u*a)doNjyqH*B';
  *             .quota_max .quota_remaining
  *   question: question_id title link score answer_count is_answered tags
  *             creation_date last_activity_date body_markdown closed_reason closed_date
+ *             view_count accepted_answer_id
  *
  * Regenerate by re-requesting /filters/create with `base=none` and that
  * `include` list, then confirm the response's `included_fields` echoes every
  * one back — a field name SE does not recognize is dropped silently, so a call
  * that merely succeeds proves nothing.
  */
-const SE_SEARCH_FILTER = '!nHklukguOOJ2_O1n7UclKs';
+const SE_SEARCH_FILTER = '!m9aa)9(5GUKgWVuYNp2gts';
 
 /** Extends withbody with closed_details.original_questions and its nested original_question fields. */
 const SE_THREAD_FILTER = '!2vHqlW)1idY*y*4O4HFN67yFvg7vfdDXn)ZlC0*rKy';
@@ -165,7 +189,7 @@ const REFERENCE_DEFINITION_LINE =
  */
 const REFERENCE_LINK = /!?\[([^[\]]*)\]\[([^[\]]*)\]/g;
 
-/** Match a reference label the way CommonMark does: case-folded, inner whitespace collapsed. */
+/** Site names and Markdown reference labels ignore case and whitespace differences. */
 function normalizeLabel(label: string): string {
   return label.trim().replace(/\s+/g, ' ').toLowerCase();
 }
@@ -363,8 +387,7 @@ export interface SearchQuestionsOptions {
 
 /** A question reference can carry an answer hint. A short answer URL has no question ID yet. */
 export type ThreadTarget =
-  | { questionId: number; answerId?: number }
-  | { questionId?: never; answerId: number };
+  { questionId: number; answerId?: number } | { questionId?: never; answerId: number };
 
 export type GetThreadOptions = ThreadTarget & {
   apiKey?: string;
@@ -374,6 +397,8 @@ export type GetThreadOptions = ThreadTarget & {
    * attempts read from it directly.
    */
   fallbackSite?: string;
+  /** URL authorities are never treated as display names. */
+  siteFromUrl?: boolean;
   answersPage?: number;
   commentsPage?: number;
   includeComments?: boolean;
@@ -402,6 +427,7 @@ export interface GetSitesOptions {
 
 /** Normalized question for tool output. */
 export interface NormalizedQuestion {
+  acceptedAnswerId?: number;
   answerCount: number;
   closedDate?: string;
   closedReason?: string;
@@ -416,6 +442,7 @@ export interface NormalizedQuestion {
   score: number;
   tags: string[];
   title: string;
+  viewCount?: number;
 }
 
 /** Normalized comment hanging off a question or an answer. */
@@ -543,6 +570,8 @@ function normalizeQuestion(q: SeQuestion): NormalizedQuestion {
     score: q.score,
     answerCount: q.answer_count,
     isAnswered: q.is_answered,
+    ...(q.accepted_answer_id !== undefined && { acceptedAnswerId: q.accepted_answer_id }),
+    ...(q.view_count !== undefined && { viewCount: q.view_count }),
     ...questionClosure(q),
     tags: q.tags,
     ...(excerpt !== undefined ? { excerpt } : {}),
@@ -588,6 +617,7 @@ function takeComments(items: SeComment[], partial: boolean): CommentState {
 export class StackExchangeService {
   private readonly apiKey: string | undefined;
   private readonly pacer = new StackExchangePacer();
+  private catalog?: { expiresAt: number; sites: NormalizedSite[] };
 
   constructor(_config: AppConfig, _storage: StorageService, apiKey?: string) {
     this.apiKey = apiKey;
@@ -621,12 +651,12 @@ export class StackExchangeService {
   private fetchSe<T>(
     url: string,
     ctx: Context,
-    attempt: SeAttempt,
+    attempt: SeAttempt & { timeoutMs?: number },
     badParameter: BadParameterMapping = invalidParameter,
   ): Promise<SeWrapper<T>> {
     const method = stackExchangeMethod(url);
     return this.pacer.run(method, attempt, () =>
-      this.fetchEnvelope<T>(url, method, ctx, attempt.signal, badParameter),
+      this.fetchEnvelope<T>(url, method, ctx, attempt.signal, badParameter, attempt.timeoutMs),
     );
   }
 
@@ -637,10 +667,11 @@ export class StackExchangeService {
     ctx: Context,
     signal: AbortSignal,
     badParameter: BadParameterMapping,
+    timeoutMs = REQUEST_TIMEOUT_MS,
   ): Promise<SeWrapper<T>> {
     let response: Response;
     try {
-      response = await fetchWithTimeout(url, REQUEST_TIMEOUT_MS, ctx, {
+      response = await fetchWithTimeout(url, timeoutMs, ctx, {
         headers: {
           'Accept-Encoding': 'gzip',
           Accept: 'application/json',
@@ -752,22 +783,150 @@ export class StackExchangeService {
     return wrapper;
   }
 
+  /** Only the first request can select a site. Persist the selection across transient retries. */
+  private primaryRead(
+    opts: { site: string; fallbackSite?: string; siteFromUrl?: boolean },
+    ctx: Context,
+  ) {
+    let siteUsed = opts.site;
+    let siteNotice: string | undefined;
+    let rejected: McpError | undefined;
+    let accepted = false;
+    return async <T>(attempt: SeAttempt, read: (site: string) => Promise<T>) => {
+      while (!accepted) {
+        if (rejected) {
+          const match = await this.resolveDisplayName(siteUsed, rejected, ctx, attempt);
+          siteNotice = `Resolved site "${siteUsed}" to "${match}". Use site "${match}" to skip name resolution on later calls.`;
+          siteUsed = match;
+          accepted = true;
+          break;
+        }
+        try {
+          const value = await read(siteUsed);
+          accepted = true;
+          return { value, siteUsed };
+        } catch (error) {
+          attempt.signal.throwIfAborted();
+          if (!(error instanceof McpError) || error.data?.reason !== 'invalid_site') throw error;
+          if (opts.fallbackSite !== undefined && siteUsed !== opts.fallbackSite) {
+            siteUsed = opts.fallbackSite;
+          } else if (opts.siteFromUrl && siteUsed === opts.site) {
+            throw error;
+          } else {
+            rejected = error;
+          }
+        }
+      }
+      return { value: await read(siteUsed), siteUsed, ...(siteNotice && { siteNotice }) };
+    };
+  }
+
+  private async resolveDisplayName(
+    name: string,
+    rejected: McpError,
+    ctx: Context,
+    attempt: SeAttempt,
+  ) {
+    if (!this.catalog || Date.now() >= this.catalog.expiresAt) {
+      const { sites, truncated } = await this.walkSites(ctx, {
+        ...attempt,
+        timeoutMs: SITE_RECOVERY_TIMEOUT_MS,
+      });
+      attempt.signal.throwIfAborted();
+      if (truncated || sites.some((s) => !s.siteType)) {
+        throw validationError(
+          'The Stack Exchange site catalog is incomplete. Pass an apiSiteParameter or domain.',
+          { reason: 'invalid_site' },
+        );
+      }
+      this.catalog = { sites, expiresAt: Date.now() + SITE_CACHE_TTL_MS };
+    }
+    const key = normalizeLabel(name);
+    const candidates = this.catalog.sites.filter(
+      (s) => s.siteType === 'main_site' && normalizeLabel(s.name) === key,
+    );
+    const [match] = candidates;
+    if (!match) throw rejected;
+    if (candidates.length > 1) {
+      const choices = candidates.map((s) => `${s.name} (${s.apiSiteParameter})`).join(', ');
+      throw validationError(
+        `Multiple main sites match. Choose an apiSiteParameter from ${choices}.`,
+        { reason: 'invalid_site' },
+      );
+    }
+    return match.apiSiteParameter;
+  }
+
+  /** Read a site-scoped API page with one deadline for site recovery and retries. */
+  getPage<T>(
+    opts: {
+      /** Preserve the operation callers see in retry failures for existing endpoints. */
+      operation?: 'searchQuestions' | 'getTagFaq';
+      path: string;
+      site: string;
+      siteFromUrl?: boolean;
+      fallbackSite?: string;
+      page: number | undefined;
+      pageSize: number;
+      filter?: string;
+      params?: Record<string, string | number | boolean | undefined>;
+    },
+    ctx: Context,
+  ) {
+    const primary = this.primaryRead(opts, ctx);
+    return withRetry(
+      async (retry) => {
+        const attempt = seAttempt(retry);
+        const { value: wrapper, ...selection } = await primary(attempt, (site) =>
+          this.fetchSe<T>(
+            this.buildUrl(opts.path, {
+              ...opts.params,
+              site,
+              page: opts.page,
+              pagesize: opts.pageSize,
+              filter: opts.filter,
+            }),
+            ctx,
+            attempt,
+          ),
+        );
+        assertQuotaRemaining(wrapper);
+        return {
+          ...selection,
+          items: wrapper.items,
+          hasMore: wrapper.has_more,
+          quotaRemaining: wrapper.quota_remaining,
+          quotaMax: wrapper.quota_max,
+        };
+      },
+      {
+        operation: opts.operation ?? 'getPage',
+        deadlineMs: OPERATION_DEADLINE_MS,
+        context: ctx,
+        baseDelayMs: 1000,
+        signal: ctx.signal,
+      },
+    );
+  }
+
   /**
    * Search questions (no bodies). `appliedSort` is the ordering the results
    * carry, in the `sort` option's own vocabulary (`newest`, never SE's
    * `creation`); it differs from the requested sort only when minScore forced
    * `votes`.
    */
-  searchQuestions(
+  async searchQuestions(
     opts: SearchQuestionsOptions,
     ctx: Context,
-  ): Promise<{
-    questions: NormalizedQuestion[];
-    quotaRemaining: number;
-    quotaMax: number;
-    hasMore: boolean;
-    appliedSort: NonNullable<SearchQuestionsOptions['sort']>;
-  }> {
+  ): Promise<
+    SiteSelection & {
+      questions: NormalizedQuestion[];
+      quotaRemaining: number;
+      quotaMax: number;
+      hasMore: boolean;
+      appliedSort: NonNullable<SearchQuestionsOptions['sort']>;
+    }
+  > {
     /**
      * SE `min` constrains the current sort field (not score), so a minScore
      * filter forces `votes` — its only score-sorted mode; otherwise it errors
@@ -778,86 +937,51 @@ export class StackExchangeService {
     const appliedSort = opts.minScore !== undefined ? 'votes' : (opts.sort ?? 'relevance');
     const sort = appliedSort === 'newest' ? 'creation' : appliedSort;
 
-    return withRetry(
-      async (retry) => {
-        const attempt = seAttempt(retry);
-        const params: Record<string, string | number | boolean | undefined> = {
-          site: opts.site,
-          q: opts.query,
-          sort,
-          pagesize: opts.pageSize ?? 10,
-          page: opts.page,
-          filter: SE_SEARCH_FILTER,
-        };
-        if (opts.tags && opts.tags.length > 0) {
-          params.tagged = opts.tags.join(';');
-        }
-        if (opts.acceptedOnly) {
-          params.accepted = 'True';
-        }
-        if (opts.minScore !== undefined) {
-          params.min = opts.minScore;
-        }
-
-        const url = this.buildUrl('/search/advanced', params);
-        const wrapper = await this.fetchSe<SeQuestion>(url, ctx, attempt);
-
-        assertQuotaRemaining(wrapper);
-
-        const questions: NormalizedQuestion[] = wrapper.items.map(normalizeQuestion);
-
-        return {
-          questions,
-          quotaRemaining: wrapper.quota_remaining,
-          quotaMax: wrapper.quota_max,
-          hasMore: wrapper.has_more,
-          appliedSort,
-        };
-      },
+    const { items, ...page } = await this.getPage<SeQuestion>(
       {
         operation: 'searchQuestions',
-        deadlineMs: OPERATION_DEADLINE_MS,
-        context: ctx,
-        baseDelayMs: 1000,
-        signal: ctx.signal,
+        path: '/search/advanced',
+        site: opts.site,
+        page: opts.page,
+        pageSize: opts.pageSize ?? 10,
+        filter: SE_SEARCH_FILTER,
+        params: {
+          q: opts.query,
+          sort,
+          tagged: opts.tags?.join(';'),
+          accepted: opts.acceptedOnly ? 'True' : undefined,
+          min: opts.minScore,
+        },
       },
+      ctx,
     );
+    return { ...page, questions: items.map(normalizeQuestion), appliedSort };
   }
 
   /**
-   * Fetch a complete Q&A thread with HTML→markdown normalization. `siteUsed` is
-   * `fallbackSite` when Stack Exchange did not recognize `site`, else `site`.
+   * Fetch a complete Q&A thread on the site selected by the first lookup.
    */
   getThread(
     opts: GetThreadOptions,
     ctx: Context,
-  ): Promise<{
-    thread: NormalizedThread;
-    answersHaveMore: boolean;
-    questionCommentsHaveMore: boolean;
-    answerCommentsHaveMore: boolean;
-    linkedLookupFailed?: 'answer' | 'comments';
-    quotaRemaining: number;
-    quotaMax: number;
-    siteUsed: string;
-  }> {
+  ): Promise<
+    SiteSelection & {
+      thread: NormalizedThread;
+      answersHaveMore: boolean;
+      questionCommentsHaveMore: boolean;
+      answerCommentsHaveMore: boolean;
+      linkedLookupFailed?: 'answer' | 'comments';
+      quotaRemaining: number;
+      quotaMax: number;
+    }
+  > {
     const answersPage = opts.answersPage ?? 1;
     const commentsPage = opts.commentsPage ?? 1;
     const requestedAnswerId = opts.answerId;
-    // Outlives the attempt: once Stack Exchange has refused `site`, a retry goes
-    // straight to the fallback instead of sending the refused site again.
-    let site = opts.site;
+    const primary = this.primaryRead(opts, ctx);
     return withRetry(
       async (retry) => {
         const attempt = seAttempt(retry);
-        const onResolvedSite = <T>(read: (site: string) => Promise<T>) =>
-          read(site).catch((error: unknown) => {
-            const fallback = opts.fallbackSite;
-            const unknownSite = error instanceof McpError && error.data?.reason === 'invalid_site';
-            if (fallback === undefined || site === fallback || !unknownSite) throw error;
-            site = fallback;
-            return read(site);
-          });
         const fetchAnswer = (
           answerId: number,
           site: string,
@@ -872,11 +996,22 @@ export class StackExchangeService {
           );
         let questionId = opts.questionId;
         let linkedAnswer: SeAnswer | undefined;
+        let selection: SiteSelection;
+        let questionWrapper: SeWrapper<SeQuestion>;
+        const fetchQuestion = (site: string) =>
+          this.fetchSe<SeQuestion>(
+            this.buildUrl(`/questions/${questionId}`, { site, filter: SE_THREAD_FILTER }),
+            ctx,
+            attempt,
+            questionIdOrParameter,
+          );
         if (opts.questionId === undefined) {
           const answerId = opts.answerId;
-          const wrapper = await onResolvedSite((chosenSite) =>
+          const { value: wrapper, ...chosen } = await primary(attempt, (chosenSite) =>
             fetchAnswer(answerId, chosenSite, answerIdOrParameter),
           );
+          selection = chosen;
+          const site = selection.siteUsed;
           assertQuotaRemaining(wrapper);
           linkedAnswer = wrapper.items.find((answer) => answer.answer_id === answerId);
           if (!linkedAnswer) {
@@ -887,16 +1022,14 @@ export class StackExchangeService {
             });
           }
           questionId = linkedAnswer.question_id;
+          questionWrapper = await fetchQuestion(site);
+        } else {
+          const { value, ...chosen } = await primary(attempt, fetchQuestion);
+          selection = chosen;
+          questionWrapper = value;
         }
+        const site = selection.siteUsed;
         const questionPath = `/questions/${questionId}`;
-        const questionWrapper = await onResolvedSite((chosenSite) =>
-          this.fetchSe<SeQuestion>(
-            this.buildUrl(questionPath, { site: chosenSite, filter: SE_THREAD_FILTER }),
-            ctx,
-            attempt,
-            questionIdOrParameter,
-          ),
-        );
 
         // Before the next request: one sent against a spent quota draws a
         // throttle_violation, which would surface as `throttled` instead.
@@ -1102,7 +1235,7 @@ export class StackExchangeService {
           ...(linkedLookupFailed ? { linkedLookupFailed } : {}),
           quotaRemaining: quota.quota_remaining,
           quotaMax: quota.quota_max,
-          siteUsed: site,
+          ...selection,
         };
       },
       {
@@ -1116,75 +1249,65 @@ export class StackExchangeService {
   }
 
   /** Fetch the tag FAQ — Stack Exchange's "frequently asked" selection for a tag, in its order. */
-  getTagFaq(
+  async getTagFaq(
     opts: GetTagFaqOptions,
     ctx: Context,
-  ): Promise<{
-    questions: NormalizedQuestion[];
-    quotaRemaining: number;
-    quotaMax: number;
-    hasMore: boolean;
-  }> {
-    return withRetry(
-      async (retry) => {
-        const attempt = seAttempt(retry);
-        const url = this.buildUrl(`/tags/${encodeURIComponent(opts.tag)}/faq`, {
-          site: opts.site,
-          pagesize: opts.pageSize ?? 10,
-          page: opts.page,
-        });
-        const wrapper = await this.fetchSe<SeQuestion>(url, ctx, attempt);
-
-        assertQuotaRemaining(wrapper);
-
-        const questions: NormalizedQuestion[] = wrapper.items.map(normalizeQuestion);
-
-        return {
-          questions,
-          quotaRemaining: wrapper.quota_remaining,
-          quotaMax: wrapper.quota_max,
-          hasMore: wrapper.has_more,
-        };
-      },
+  ): Promise<
+    SiteSelection & {
+      questions: NormalizedQuestion[];
+      quotaRemaining: number;
+      quotaMax: number;
+      hasMore: boolean;
+    }
+  > {
+    const { items, ...page } = await this.getPage<SeQuestion>(
       {
         operation: 'getTagFaq',
-        deadlineMs: OPERATION_DEADLINE_MS,
-        context: ctx,
-        baseDelayMs: 1000,
-        signal: ctx.signal,
+        path: `/tags/${encodeURIComponent(opts.tag)}/faq`,
+        site: opts.site,
+        page: opts.page,
+        pageSize: opts.pageSize ?? 10,
       },
+      ctx,
     );
+    return { ...page, questions: items.map(normalizeQuestion) };
   }
 
   /** Fetch a user profile + top tags. */
   getUser(
     opts: GetUserOptions,
     ctx: Context,
-  ): Promise<{
-    user: NormalizedUser;
-    quotaRemaining: number;
-    quotaMax: number;
-  }> {
+  ): Promise<
+    SiteSelection & {
+      user: NormalizedUser;
+      quotaRemaining: number;
+      quotaMax: number;
+    }
+  > {
+    const primary = this.primaryRead(opts, ctx);
     return withRetry(
       async (retry) => {
         const attempt = seAttempt(retry);
-        const profileUrl = this.buildUrl(`/users/${opts.userId}`, {
-          site: opts.site,
-          filter: SE_USER_FILTER,
-        });
-        const profileWrapper = await this.fetchSe<SeUser>(profileUrl, ctx, attempt);
+        const { value: profileWrapper, ...selection } = await primary(attempt, (site) =>
+          this.fetchSe<SeUser>(
+            this.buildUrl(`/users/${opts.userId}`, { site, filter: SE_USER_FILTER }),
+            ctx,
+            attempt,
+          ),
+        );
+        const site = selection.siteUsed;
         // Before the next request, as in getThread.
         assertQuotaRemaining(profileWrapper);
         const u = profileWrapper.items[0];
         if (!u) {
-          throw notFound(`User ID ${opts.userId} not found on site "${opts.site}".`, {
+          throw notFound(`User ID ${opts.userId} not found on site "${site}".`, {
             reason: 'user_not_found',
             userId: opts.userId,
-            site: opts.site,
+            site,
           });
         }
         const topTagsUrl = this.buildUrl(`/users/${opts.userId}/top-answer-tags`, {
-          site: opts.site,
+          site,
           pagesize: 10,
         });
         const topTagsWrapper = await this.fetchSe<SeTopTag>(topTagsUrl, ctx, attempt);
@@ -1213,6 +1336,7 @@ export class StackExchangeService {
 
         return {
           user,
+          ...selection,
           quotaRemaining: topTagsWrapper.quota_remaining,
           quotaMax: topTagsWrapper.quota_max,
         };
@@ -1238,58 +1362,61 @@ export class StackExchangeService {
     quotaMax: number;
     truncated: boolean;
   }> {
-    return withRetry(
-      async (retry) => {
-        const attempt = seAttempt(retry);
-        // SE API returns site names and audiences HTML-encoded (e.g. "Unix &amp; Linux")
-        const normalizeSite = (s: SeSite): NormalizedSite => ({
-          name: decodeHtmlEntities(s.name),
-          apiSiteParameter: s.api_site_parameter,
-          siteUrl: s.site_url,
-          ...(s.audience ? { audience: decodeHtmlEntities(s.audience) } : {}),
-          ...(s.site_type !== undefined ? { siteType: s.site_type } : {}),
+    return withRetry((retry) => this.walkSites(ctx, seAttempt(retry)), {
+      operation: 'getSites',
+      deadlineMs: OPERATION_DEADLINE_MS,
+      context: ctx,
+      baseDelayMs: 1000,
+      signal: ctx.signal,
+    });
+  }
+
+  private async walkSites(ctx: Context, attempt: SeAttempt & { timeoutMs?: number }) {
+    // SE API returns site names and audiences HTML-encoded (e.g. "Unix &amp; Linux")
+    const normalizeSite = (s: z.infer<typeof sitePageSchema>['items'][number]): NormalizedSite => ({
+      name: decodeHtmlEntities(s.name),
+      apiSiteParameter: s.api_site_parameter,
+      siteUrl: s.site_url,
+      ...(s.audience ? { audience: decodeHtmlEntities(s.audience) } : {}),
+      ...(s.site_type !== undefined ? { siteType: s.site_type } : {}),
+    });
+
+    /**
+     * One page of the walk. The quota check sits here rather than on the
+     * result: this is the only method that loops, so an exhausted quota
+     * discovered on page 1 would otherwise be followed by up to nine more
+     * requests that cannot succeed. Checking every page matches what the
+     * single-request methods do with their one response.
+     */
+    const fetchPage = async (page: number) => {
+      const wrapper = await this.fetchSe<unknown>(
+        this.buildUrl('/sites', { pagesize: SITES_PAGE_SIZE, page }),
+        ctx,
+        attempt,
+      );
+      assertQuotaRemaining(wrapper);
+      const parsed = sitePageSchema.safeParse(wrapper);
+      if (!parsed.success)
+        throw serviceUnavailable('Stack Exchange returned an incomplete site page.', {
+          reason: 'upstream_unavailable',
         });
+      return parsed.data;
+    };
 
-        /**
-         * One page of the walk. The quota check sits here rather than on the
-         * result: this is the only method that loops, so an exhausted quota
-         * discovered on page 1 would otherwise be followed by up to nine more
-         * requests that cannot succeed. Checking every page matches what the
-         * single-request methods do with their one response.
-         */
-        const fetchPage = async (page: number) => {
-          const wrapper = await this.fetchSe<SeSite>(
-            this.buildUrl('/sites', { pagesize: SITES_PAGE_SIZE, page }),
-            ctx,
-            attempt,
-          );
-          assertQuotaRemaining(wrapper);
-          return wrapper;
-        };
+    let wrapper = await fetchPage(1);
+    const sites: NormalizedSite[] = wrapper.items.map(normalizeSite);
 
-        let wrapper = await fetchPage(1);
-        const sites: NormalizedSite[] = wrapper.items.map(normalizeSite);
+    for (let page = 2; wrapper.has_more && page <= MAX_SITE_PAGES; page++) {
+      wrapper = await fetchPage(page);
+      sites.push(...wrapper.items.map(normalizeSite));
+    }
 
-        for (let page = 2; wrapper.has_more && page <= MAX_SITE_PAGES; page++) {
-          wrapper = await fetchPage(page);
-          sites.push(...wrapper.items.map(normalizeSite));
-        }
-
-        return {
-          sites,
-          quotaRemaining: wrapper.quota_remaining,
-          quotaMax: wrapper.quota_max,
-          truncated: wrapper.has_more,
-        };
-      },
-      {
-        operation: 'getSites',
-        deadlineMs: OPERATION_DEADLINE_MS,
-        context: ctx,
-        baseDelayMs: 1000,
-        signal: ctx.signal,
-      },
-    );
+    return {
+      sites,
+      quotaRemaining: wrapper.quota_remaining,
+      quotaMax: wrapper.quota_max,
+      truncated: wrapper.has_more,
+    };
   }
 }
 

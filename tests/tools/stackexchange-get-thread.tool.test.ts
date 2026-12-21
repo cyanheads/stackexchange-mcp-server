@@ -131,7 +131,11 @@ describe('stackexchangeGetThread handler', () => {
     });
     await stackexchangeGetThread.handler(input, ctx);
     expect(svc.getThread).toHaveBeenCalledWith(
-      expect.objectContaining({ questionId: 11227809, site: 'stackoverflow.com' }),
+      expect.objectContaining({
+        questionId: 11227809,
+        site: 'stackoverflow.com',
+        siteFromUrl: true,
+      }),
       ctx,
     );
   });

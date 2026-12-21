@@ -1,5 +1,5 @@
 /**
- * @fileoverview Question closure data on the three tools that return questions.
+ * @fileoverview Closure and question statistics on tools that return questions.
  * @module tests/tools/question-closure.contract
  */
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
@@ -35,6 +35,43 @@ function serveQuestion(fields: Record<string, unknown>) {
 
 beforeEach(() => initStackExchangeService({} as AppConfig, {} as StorageService));
 afterEach(() => vi.restoreAllMocks());
+
+describe.each([
+  ['search', () => runToolContract(stackexchangeSearchQuestions, { query: 'copy' })],
+  ['FAQ', () => runToolContract(stackexchangeGetTagFaq, { tag: 'python' })],
+] as const)('%s question statistics', (_name, call) => {
+  it.each([0, 125])(
+    'reports %i views and the accepted answer without another request',
+    async (views) => {
+      const fetch = serveQuestion({
+        is_answered: true,
+        answer_count: 1,
+        accepted_answer_id: 79996837,
+        view_count: views,
+      });
+      const result = await call();
+      expect(result.structuredContent).toMatchObject({
+        questions: [{ isAnswered: true, acceptedAnswerId: 79996837, viewCount: views }],
+      });
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(text).toContain(`**Views:** ${views}`);
+      expect(text).toContain('**Accepted Answer ID:** 79996837');
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps an answered question distinct from an accepted answer', async () => {
+    const fetch = serveQuestion({ is_answered: true, answer_count: 1 });
+    const result = await call();
+    expect(result.structuredContent).toMatchObject({ questions: [{ isAnswered: true }] });
+    expect(result.structuredContent).not.toHaveProperty('questions.0.acceptedAnswerId');
+    expect(result.structuredContent).not.toHaveProperty('questions.0.viewCount');
+    const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(text).toContain('**Answered:** Yes');
+    expect(text).not.toMatch(/Views:|Accepted Answer ID:/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('question closure on the wire', () => {
   it('keeps the body and omits closure fields on an open thread', async () => {

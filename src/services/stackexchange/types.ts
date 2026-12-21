@@ -131,17 +131,3 @@ export interface SeTopTag {
   question_score?: number;
   tag_name: string;
 }
-
-/** Site entry from /sites endpoint (raw upstream). */
-export interface SeSite {
-  /** The value to pass as the `site` parameter on all other endpoints. */
-  api_site_parameter: string;
-  audience?: string;
-  /** Raw icon or logo image URL. */
-  icon_url?: string;
-  launch_date?: number;
-  name: string;
-  site_state?: string;
-  site_type?: string;
-  site_url: string;
-}

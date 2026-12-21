@@ -55,7 +55,12 @@ const makeUser = (overrides: FixtureOverrides<NormalizedUser> = {}): NormalizedU
   });
 
 const makeUserResult = (user = makeUser()) => ({
-  getUser: vi.fn().mockResolvedValue({ user, quotaRemaining: 250, quotaMax: 300 }),
+  getUser: vi.fn(async ({ site }: { site: string }) => ({
+    user,
+    quotaRemaining: 250,
+    quotaMax: 300,
+    siteUsed: site,
+  })),
 });
 
 beforeEach(() => {

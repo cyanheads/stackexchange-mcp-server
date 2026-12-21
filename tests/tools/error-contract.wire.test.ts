@@ -21,8 +21,10 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stackexchangeGetPostRevisions } from '@/mcp-server/tools/definitions/stackexchange-get-post-revisions.tool.js';
 import { stackexchangeGetTagFaq } from '@/mcp-server/tools/definitions/stackexchange-get-tag-faq.tool.js';
 import { stackexchangeGetThread } from '@/mcp-server/tools/definitions/stackexchange-get-thread.tool.js';
+import { stackexchangeGetTopAnswerers } from '@/mcp-server/tools/definitions/stackexchange-get-top-answerers.tool.js';
 import { stackexchangeGetUser } from '@/mcp-server/tools/definitions/stackexchange-get-user.tool.js';
 import { stackexchangeListSites } from '@/mcp-server/tools/definitions/stackexchange-list-sites.tool.js';
 import { stackexchangeSearchQuestions } from '@/mcp-server/tools/definitions/stackexchange-search-questions.tool.js';
@@ -324,7 +326,14 @@ describe('discovery fixes on both wire surfaces', () => {
     );
   });
 
-  it.each(['', '  '])('reports an invalid FAQ tag locally for %j', async (tag) => {
+  it('passes a dotted FAQ tag through as one path segment', async () => {
+    const spy = mockFetch(() => seOk({ items: [] }));
+    const result = await runToolContract(stackexchangeGetTagFaq, { tag: ' .net ' });
+    expect(result.isError).toBeFalsy();
+    expect(new URL(String(spy.mock.calls[0]?.[0])).pathname).toBe('/2.3/tags/.net/faq');
+  });
+
+  it.each(['', '  ', '.', ' .. '])('reports an invalid FAQ tag locally for %j', async (tag) => {
     const fetchSpy = mockFetch(() => seOk({ items: [] }));
     const result = await runToolContract(stackexchangeGetTagFaq, { tag });
 
@@ -1652,6 +1661,16 @@ const hangUntilAborted = async (_input: unknown, init?: RequestInit): Promise<Re
 /** One minimal valid call per tool, each reaching Stack Exchange first thing. */
 const TOOL_CALLS: ReadonlyArray<readonly [string, Contracted, () => Promise<ToolResult>]> = [
   [
+    'stackexchange_get_top_answerers',
+    stackexchangeGetTopAnswerers,
+    () => runToolContract(stackexchangeGetTopAnswerers, { tag: 'python' }),
+  ],
+  [
+    'stackexchange_get_post_revisions',
+    stackexchangeGetPostRevisions,
+    () => runToolContract(stackexchangeGetPostRevisions, { postIdOrUrl: ['70974264'] }),
+  ],
+  [
     'stackexchange_search_questions',
     stackexchangeSearchQuestions,
     () => runToolContract(stackexchangeSearchQuestions, { query: 'generics' }),
@@ -1691,6 +1710,18 @@ describe('throttling on the wire', () => {
     expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
     expect(error.data).toMatchObject({ reason: 'throttled', retryAfter: 83_980 });
     expectRecoveryParity(result, def, 'throttled');
+    for (const phrase of [
+      'method across sites',
+      'HTTP 429',
+      'throttle_violation',
+      'hours',
+      'daily quota',
+      'STACKEXCHANGE_API_KEY',
+      '10,000',
+    ]) {
+      expect(error.data?.recovery?.hint).toContain(phrase);
+      expect(wireText(result)).toContain(phrase);
+    }
     // The wait reaches format()-only clients too, not just the JSON surface.
     expect(wireText(result)).toContain('83980 seconds');
     expect(fetchSpy).toHaveBeenCalledTimes(1);
@@ -1772,31 +1803,8 @@ describe('unrecognized API key', () => {
     mockFetch(() => seBadParameter(UNRECOGNIZED_KEY_MESSAGE));
   });
 
-  it('is a configuration fault on stackexchange_search_questions', async () => {
-    const result = await runToolContract(stackexchangeSearchQuestions, { query: 'generics' });
-    expectDeploymentFault(result, stackexchangeSearchQuestions);
-  });
-
-  it('is a configuration fault on stackexchange_get_tag_faq', async () => {
-    const result = await runToolContract(stackexchangeGetTagFaq, { tag: 'python' });
-    expectDeploymentFault(result, stackexchangeGetTagFaq);
-  });
-
-  it('is a configuration fault on stackexchange_get_user', async () => {
-    const result = await runToolContract(stackexchangeGetUser, { userId: 22656 });
-    expectDeploymentFault(result, stackexchangeGetUser);
-  });
-
-  it('is a configuration fault on stackexchange_get_thread', async () => {
-    const result = await runToolContract(stackexchangeGetThread, {
-      questionIdOrUrl: '11227809',
-    });
-    expectDeploymentFault(result, stackexchangeGetThread);
-  });
-
-  it('is a configuration fault on stackexchange_list_sites', async () => {
-    const result = await runToolContract(stackexchangeListSites, {});
-    expectDeploymentFault(result, stackexchangeListSites);
+  it.each(TOOL_CALLS)('is a configuration fault on %s', async (_name, def, run) => {
+    expectDeploymentFault(await run(), def);
   });
 
   it('is never reported as invalid_site', async () => {
@@ -1922,6 +1930,7 @@ const recordThreadFetch = (
     const path = url.pathname.replace(/^\/2\.3/, '');
     const sentSite = url.searchParams.get('site');
     sent.push({ path, site: sentSite, params });
+    if (path === '/sites') return seOk({ items: [] });
 
     if (sentSite && opts.unknownSites?.includes(sentSite)) {
       return seBadParameter(`No site found for name \`${sentSite}\``);
@@ -2194,14 +2203,18 @@ describe('get_thread site resolution — shapes 0.1.17 answered correctly (chara
   });
 
   it('reports the fallback site, not the URL host, when the supplied site is unknown too', async () => {
-    const { spy } = recordThreadFetch({ unknownSites: ['example.com', 'notasite'] });
+    const { sent } = recordThreadFetch({ unknownSites: ['example.com', 'notasite'] });
 
     const result = await runToolContract(stackexchangeGetThread, {
       questionIdOrUrl: 'https://example.com/questions/1',
       site: 'notasite',
     });
 
-    expect(spy).toHaveBeenCalledTimes(2);
+    expect(sent.map(({ site, path }) => [site, path])).toEqual([
+      ['example.com', '/questions/1'],
+      ['notasite', '/questions/1'],
+      [null, '/sites'],
+    ]);
     const error = wireError(result);
     expect(error.data?.reason).toBe('invalid_site');
     expect(error.message).toContain('notasite');

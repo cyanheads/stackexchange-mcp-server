@@ -6,9 +6,11 @@
 
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
-| `stackexchange_search_questions` | Search questions across a Stack Exchange site. Returns ranked questions with title, score, answer count, accepted status, tags, ask and last-activity dates, and a prose excerpt — no full bodies at this stage. Entry point; results supply `question_id` for `stackexchange_get_thread`. Reports the sort applied (`appliedSort`), with `sortOverrideReason` when a score threshold forced `votes` over the requested sort. | `query` (string), `site` (default `stackoverflow`), `tags` (string[]), `acceptedOnly` (bool), `minScore` (int), `sort` (enum: relevance\|votes\|activity\|newest), `pageSize` (max 30), `page` (1-based) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
+| `stackexchange_search_questions` | Search questions across a Stack Exchange site. Returns ranked questions with title, score, answer count, views, answered status and optional accepted answer ID, tags, ask and last-activity dates, and a prose excerpt — no full bodies at this stage. Entry point; results supply `questionId` for `stackexchange_get_thread`. Reports the sort applied (`appliedSort`), with `sortOverrideReason` when a score threshold forced `votes` over the requested sort. | `query` (string), `site` (default `stackoverflow`), `tags` (string[]), `acceptedOnly` (bool), `minScore` (int), `sort` (enum: relevance\|votes\|activity\|newest), `pageSize` (max 30), `page` (1-based) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
 | `stackexchange_get_thread` | Read a question or answer URL, a page of answers and optional comments. Duplicate questions carry their original question IDs. | `questionIdOrUrl`, `site`, `includeComments`, `maxAnswers`, `answersPage`, `commentsPage` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
-| `stackexchange_get_tag_faq` | A tag's frequently asked questions on a site — Stack Exchange's own selection, returned in its order and not sorted by score. Maps to `/tags/{tag}/faq`. Returns question list without bodies; use `stackexchange_get_thread` to read any result. | `tag` (string), `site` (default `stackoverflow`), `pageSize` (max 30), `page` (1-based) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
+| `stackexchange_get_post_revisions` | Read a page of edits and vote events across up to 100 posts on one site. | `postIdOrUrl`, `site`, `includeBodies`, `page`, `pageSize` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
+| `stackexchange_get_tag_faq` | A tag's frequently asked questions on a site — Stack Exchange's own selection, returned in its order and not sorted by score. Maps to `/tags/{tag}/faq`. Returns questions with views and accepted answer IDs when available; use `stackexchange_get_thread` to read any result. | `tag` (string), `site` (default `stackoverflow`), `pageSize` (max 30), `page` (1-based) | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
+| `stackexchange_get_top_answerers` | Read the top 20 answerers by score for a tag. | `tag`, `site`, `period`, `page`, `pageSize` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
 | `stackexchange_get_user` | Read the user profile and the first ten tags from `/users/{id}/top-answer-tags` in answer-score order. | `userId`, `site` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
 | `stackexchange_list_sites` | Search site names, API site parameters and audiences. The standalone `meta` token includes meta sites. A partial page walk is disclosed. | `filter` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: true` |
 
@@ -20,10 +22,10 @@ Six reasons are shared, because they arise in `fetchSe` rather than in any one t
 
 | reason | code | when | retryable |
 |:-------|:-----|:-----|:----------|
-| `invalid_site` | `ValidationError` | SE answers a bad `site` with prose — `No site found for name \`x\`` | No — use `stackexchange_list_sites` to discover valid values |
+| `invalid_site` | `ValidationError` | Stack Exchange rejects the site and the server cannot select a unique main site by name | No — use `stackexchange_list_sites` to discover valid values |
 | `invalid_parameter` | `ValidationError` | SE rejects a request parameter and names the bare field (`pagesize`, `tagged`) | No — correct the named parameter |
 | `invalid_api_key` | `ConfigurationError` | SE does not recognize the key the server is configured with | No — no tool input fixes it; an operator corrects `STACKEXCHANGE_API_KEY` |
-| `throttled` | `RateLimited` | SE throttles this server's IP — a `throttle_violation` envelope or a bare HTTP 429 — or a `backoff` window outlasts the call's deadline | After `retryAfter` seconds (also in the message). Retried within the call while the wait fits its deadline and is 30 s or less; a wait of hours means the IP's daily quota is spent |
+| `throttled` | `RateLimited` | SE throttles this server's IP — a `throttle_violation` envelope or a bare HTTP 429 — or a `backoff` window outlasts the call's deadline | After `retryAfter` seconds (also in the message). Retried within the call while the wait fits its deadline and is 30 s or less; an IP throttle lasting hours can indicate the IP's daily quota is spent |
 | `pacer_shed` | `RateLimited` | The framework pacer sheds a call whose queue wait would outlast its deadline | After `retryAfter` seconds (also in the message) |
 | `upstream_unavailable` | `ServiceUnavailable` | SE answers a `temporarily_unavailable` (503) or `internal_error` (500) envelope, or a body that is not the expected JSON envelope | Yes — retried like a 5xx within the call; past that SE is degraded, retry in a few minutes |
 
@@ -43,7 +45,9 @@ Per-tool reasons on top of those:
 | `stackexchange_get_thread` | `invalid_id_or_url` | `ValidationError` | The input has no recognized question ID or question/answer link, or Stack Exchange refused its ID. |
 | `stackexchange_get_thread` | `answer_not_found` | `NotFound` | A short answer link names an unavailable answer. |
 | `stackexchange_get_thread` | `paging_depth_limit` | `Forbidden` | A keyless answer or comment request exceeds the upstream page limit. |
-| `stackexchange_get_tag_faq` | `invalid_tag` | `ValidationError` | The tag is blank after trimming. |
+| `stackexchange_get_tag_faq`, `stackexchange_get_top_answerers` | `invalid_tag` | `ValidationError` | The trimmed tag is empty, `.` or `..`. The URL parser would remove a dot segment. |
+| `stackexchange_get_post_revisions` | `invalid_post`, `mixed_sites` | `ValidationError` | Invalid post reference or conflicting site scopes. |
+| `stackexchange_get_post_revisions`, `stackexchange_get_top_answerers` | `paging_depth_limit` | `Forbidden` | The upstream refuses a deep keyless page. |
 | `stackexchange_get_user` | `user_not_found` | `NotFound` | Same empty-items pattern as questions |
 | `stackexchange_get_user` | `invalid_user_id` | `ValidationError` | `userId` above 2147483647 — SE user IDs are 32-bit signed integers |
 
@@ -82,7 +86,7 @@ Wraps the Stack Exchange API v2.3 (`https://api.stackexchange.com/docs`). Read-o
 - Rate limit: keyless ~300 req/day per IP; optional `STACKEXCHANGE_API_KEY` env var lifts to ~10,000/day
 - Respect the `backoff` field: some responses include a `backoff: N` (seconds) the service layer must honor
 - HTTP 400 error envelope: `{ error_id, error_message, error_name }` — map to typed errors
-- **Empty-items ≠ not-found for questions/users:** `GET /questions/{id}` and `GET /users/{id}` return HTTP 200 with `{"items":[]}` when the ID is valid-format but nonexistent (confirmed via live probe). `get_thread` and `get_user` must check for empty `items[]` and throw `not_found`; they must NOT return an empty result.
+- For a missing question or profile, map an empty HTTP 200 response to `question_not_found` or `user_not_found` respectively.
 - No fabricated ranking: surface real score and accepted flag; never synthesize a confidence number
 
 ---
@@ -136,13 +140,16 @@ Each step after the service layer is independently testable with mock context.
 |:-----|:-----------|:-----|
 | Questions | search, fetch-with-body | `search_questions`, `get_thread` |
 | Answers | fetch-with-body (as part of thread) | `get_thread` |
-| Tags | FAQ/top questions | `get_tag_faq` |
+| Tags | FAQ and answer-score ranking | `get_tag_faq`, `get_top_answerers` |
+| Revisions | edit history by post ID | `get_post_revisions` |
 | Users | profile + top tags | `get_user` |
 | Sites | enumerate | `list_sites` |
 
 ---
 
 ## Workflow Analysis
+
+Counts assume a recognized site and no retries. Resolving a rejected display name adds a catalog walk unless cached, then a retry on a unique match. Each catalog page during recovery gets two seconds from dispatch through body read so that an unrelated request can use the shared slot promptly. Explicit site discovery keeps the normal 30-second request timeout.
 
 `stackexchange_get_thread` — 2 upstream calls:
 
@@ -168,13 +175,17 @@ If the answer-tag route returns no items, the profile carries `topTags: []`. An 
 
 ## Design Decisions
 
-**No HTML→markdown library dependency.** SE post bodies use a predictable, limited HTML tag set (`<p>`, `<pre><code>`, `<strong>`, `<em>`, `<a>`, `<ul>`, `<ol>`, `<li>`, `<h1>`-`<h6>`, `<blockquote>`, `<code>` inline). A custom normalizer covers this in ~80 lines with no peer dependency. The framework's `HtmlExtractor` (defuddle + linkedom) is designed for full web pages and adds unnecessary complexity for fragments; `turndown` would work but adds a dep for a task this small.
+**HTML fragments.** The same parser handles post, revision and comment HTML, preserving code blocks, links, tables and nested formatting without a full-page extraction dependency.
 
-**The server owns the upstream filters.** The question lookup extends `withbody` to return duplicate targets alongside the body. The search filter selects Markdown source for excerpts and closure fields for status. Answer and comment requests use `withbody`.
+**The server owns the upstream filters.** The question lookup extends `withbody` to return duplicate targets alongside the body. The search filter selects Markdown source for excerpts and includes closure details, views and accepted answer IDs. The FAQ default filter already includes those statistics. Answer and comment requests use `withbody`. Revisions request it only for `includeBodies`.
 
 **Answer order.** When a page contains the accepted answer, it appears first. The remaining answers are sorted by score. Only page 1 brings in an accepted answer outside its vote-ranked page.
 
-**`list_sites` uses local filter, not upstream search.** The full SE network has 365 sites counting per-site metas — a bounded, rarely-changing list. Four pages of 100 retrieve them all. Client-side `filter` matching is appropriate here; there's no upstream search for sites.
+**Site resolution.** Pass the caller’s value upstream first so working domains, aliases and API parameters require no extra requests. On `invalid_site`, match a complete catalog of decoded main-site names, ignoring case and whitespace differences. Cache complete results for one hour. Retry only a unique match and report the substitution alongside paging and empty-result guidance. Discovery still filters the network locally.
+
+**Revision pages.** One `/posts/{ids}/revisions` request preserves upstream order across posts. Carry the post ID on each row because the next row can belong to another post. A title-only edit or vote event may omit the body.
+
+**Tag rankings.** `/tags/{tag}/top-answerers/{period}` supplies at most 20 answerers, ordered by score. Use its paging and tie order unchanged. `month` spans the last 30 days.
 
 **A question URL carries its own site.** Question IDs are per-site, so `get_thread` reads a URL's question from the URL's host and sends that host upstream as `site`. SE resolves a host the same way it resolves an `api_site_parameter`, and resolves a host listed in a site's `aliases` too (confirmed live: `meta.unix.stackexchange.com` reaches `unix.meta`), so no mapping table is kept for the request. Off-domain aliases resolve too (confirmed live: `arqade.com` → `gaming`, `askdifferent.com` → `apple`, `programmers.stackexchange.com` → `softwareengineering`). The host is the authority directly in front of the first `/questions/{id}` in the input — after `//`, or, when no scheme was written, after the start of the text, whitespace, `<`, `(`, `[` or a quote — so wrapped forms (`<https://…>`, `<unix.stackexchange.com/questions/…>`, `"unix.stackexchange.com/questions/…"`, `see unix.stackexchange.com/questions/…`, a markdown link target, an archive URL around a question URL) read the inner host. The trailing dot of a fully qualified host (`stackoverflow.com.`) is dropped, since SE answers the dotted form "No site found". A host must hold two labels, so a relative path (`./questions/88490`, `../questions/88490`) is not read as one. Text with that path but no host in front of it (`/questions/88490`) reads from `site`, as numeric IDs do.
 
@@ -184,7 +195,7 @@ If the answer-tag route returns no items, the profile carries `topTags: []`. An 
 
 **No resources.** SE content is dynamic (votes change, new answers appear). The tool surface is self-sufficient for all tool-only agents.
 
-**`stackexchange_get_user` is a lightweight add.** The user tool is useful primarily for credibility context on an answer author. It doesn't justify its own dedicated tool chain but rounds out the surface — `get_thread` surfaces `owner.user_id`, and `get_user` then resolves the author without a separate search.
+**User lookup.** A thread’s `authorUserId`, an edit’s `editorUserId` and a top answerer’s `userId` identify a profile on the same site.
 
 **Quota limit exposed in enrichment.** The `quota_remaining` and `quota_max` fields from every SE response are surfaced via `ctx.enrich()` so agents can plan around rate limits without the server needing to fail.
 

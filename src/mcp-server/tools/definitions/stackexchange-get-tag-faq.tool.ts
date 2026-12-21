@@ -7,7 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getStackExchangeService } from '@/services/stackexchange/stackexchange-service.js';
-import { appendClosureStats, closureFields } from '../question-closure.js';
+import { questionRow, questionStats } from '../question-stats.js';
 
 export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
   title: 'Get Stack Exchange Tag FAQ',
@@ -22,13 +22,13 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
     tag: z
       .string()
       .describe(
-        'Tag to look up (e.g. "python", "javascript", "docker"). Must match exactly after trimming surrounding whitespace.',
+        'Exact tag name after trimming whitespace, e.g. "python" or ".net". Empty names, "." and ".." are invalid.',
       ),
     site: z
       .string()
       .default('stackoverflow')
       .describe(
-        'Stack Exchange site — the apiSiteParameter (e.g. "stackoverflow", "superuser") or the site\'s domain (e.g. "superuser.com"). Blank or omitted defaults to "stackoverflow". Call stackexchange_list_sites to discover valid values.',
+        'Stack Exchange site — the apiSiteParameter (e.g. "stackoverflow", "superuser") or the site\'s domain (e.g. "superuser.com"). Blank or omitted defaults to "stackoverflow". A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
       ),
     pageSize: z
       .number()
@@ -44,52 +44,22 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       .default(1)
       .describe(
         'Page of results to return, 1-based (default 1). Page 2 with pageSize 10 returns results 11–20. ' +
-          'Each page is a separate upstream call and costs one API quota unit, which matters on the keyless 300/day tier. ' +
+          'Each page costs one API quota unit on a recognized site (300/day without a key). Resolving a rejected display name adds requests. ' +
           'Without STACKEXCHANGE_API_KEY, Stack Exchange refuses any page above 25.',
       ),
   }),
   output: z.object({
     questions: z
       .array(
-        z
-          .object({
-            ...closureFields,
-            questionId: z
-              .number()
-              .int()
-              .describe('Question ID — pass to stackexchange_get_thread to fetch the full thread.'),
-            title: z.string().describe('Question title.'),
-            link: z.string().describe('Direct URL to the question.'),
-            score: z.number().int().describe('Question score (upvotes minus downvotes).'),
-            answerCount: z.number().int().describe('Total number of answers.'),
-            isAnswered: z
-              .boolean()
-              .describe(
-                'True when the question has an accepted answer or at least one positively-scored answer.',
-              ),
-            tags: z
-              .array(z.string().describe('A tag applied to this question.'))
-              .describe('Tags applied to this question.'),
-            creationDate: z
-              .string()
-              .optional()
-              .describe(
-                'ISO 8601 timestamp of when the question was asked — use it to judge whether the advice is still current.',
-              ),
-            lastActivityDate: z
-              .string()
-              .optional()
-              .describe(
-                'ISO 8601 timestamp of the most recent activity on the question (edit, answer, or comment).',
-              ),
-          })
-          .describe('A Stack Exchange FAQ question with score, answer count, tags, and dates.'),
+        questionRow.describe(
+          'A Stack Exchange FAQ question with score, answer count, tags, and dates.',
+        ),
       )
       .describe(
         "The frequently asked questions for the specified tag, in Stack Exchange's order — not sorted by score.",
       ),
     tag: z.string().describe('Tag name used for this FAQ lookup.'),
-    site: z.string().describe('Stack Exchange site used for this lookup, as passed in site.'),
+    site: z.string().describe('Effective Stack Exchange site used for this lookup.'),
     page: z
       .number()
       .int()
@@ -123,9 +93,9 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
     {
       reason: 'invalid_tag',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The supplied tag is empty or contains only whitespace.',
+      when: 'The trimmed tag is empty, "." or "..".',
       recovery:
-        'Pass a tag name such as "python", or use stackexchange_search_questions to browse.',
+        'Pass a tag name such as "python" or ".net" instead of a blank, "." or "..", or use stackexchange_search_questions to browse.',
     },
     {
       reason: 'invalid_site',
@@ -133,7 +103,7 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The provided site value is not a valid Stack Exchange network site identifier.',
       recovery:
-        'Call stackexchange_list_sites to discover valid site apiSiteParameter values and retry.',
+        'Call stackexchange_list_sites and retry with an apiSiteParameter or domain. A display name must match exactly one main site, ignoring case and whitespace differences.',
     },
     {
       reason: 'invalid_parameter',
@@ -158,7 +128,7 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       code: JsonRpcErrorCode.RateLimited,
       when: 'Stack Exchange returned an IP throttle, or the backoff for this API method exceeds the remaining time.',
       recovery:
-        'Wait the retryAfter seconds shown before retrying. A method backoff applies to that method across sites. HTTP 429 and throttle_violation apply to every method.',
+        'Wait the retryAfter seconds shown before retrying. A method backoff applies to that method across sites. HTTP 429 and throttle_violation apply to every method. An IP throttle lasting hours can indicate exhausted daily quota. A registered STACKEXCHANGE_API_KEY raises the default allowance to 10,000 requests per day.',
     },
     {
       reason: 'pacer_shed',
@@ -195,14 +165,21 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
 
   async handler(input, ctx) {
     const tag = input.tag.trim();
-    if (!tag) throw ctx.fail('invalid_tag', 'A tag name is required.');
+    if (!tag || tag === '.' || tag === '..')
+      throw ctx.fail('invalid_tag', 'A valid tag name is required.');
 
-    const site = input.site.trim() || 'stackoverflow';
     const svc = getStackExchangeService();
-    const { questions, quotaRemaining, quotaMax, hasMore } = await svc.getTagFaq(
+    const {
+      questions,
+      quotaRemaining,
+      quotaMax,
+      hasMore,
+      siteUsed: site,
+      siteNotice,
+    } = await svc.getTagFaq(
       {
         tag,
-        site,
+        site: input.site.trim() || 'stackoverflow',
         pageSize: input.pageSize,
         page: input.page,
       },
@@ -218,16 +195,16 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       ctx.enrich.truncated({
         shown: questions.length,
         cap: input.pageSize,
-        guidance:
-          `Showing page ${input.page}; Stack Exchange has more results. ` +
-          `Request page ${input.page + 1} with the same tag and pageSize to continue — one API quota unit per page.`,
+        guidance: `${siteNotice ? `${siteNotice} ` : ''}Showing page ${input.page}; Stack Exchange has more results. Request page ${input.page + 1} with the same tag and pageSize to continue — one API quota unit per page${siteNotice ? ` with site "${site}"` : ''}.`,
       });
     } else if (questions.length === 0) {
-      ctx.enrich.notice(
+      const emptyNotice =
         input.page > 1
           ? `Page ${input.page} is past the end of the FAQ for tag "${tag}" on ${site}. Request a lower page.`
-          : `No FAQ questions found for tag "${tag}" on ${site}. Verify the tag name or try a different site.`,
-      );
+          : `No FAQ questions found for tag "${tag}" on ${site}. Verify the tag name or try a different site.`;
+      ctx.enrich.notice(siteNotice ? `${siteNotice} ${emptyNotice}` : emptyNotice);
+    } else if (siteNotice) {
+      ctx.enrich.notice(siteNotice);
     }
 
     ctx.log.info('Fetched SE tag FAQ', {
@@ -259,16 +236,7 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
     }
     for (const q of result.questions) {
       lines.push(`### ${escapeMarkdownInline(q.title)}`);
-      const stats = [
-        `**ID:** ${q.questionId}`,
-        `**Score:** ${q.score}`,
-        `**Answers:** ${q.answerCount}`,
-        `**Answered:** ${q.isAnswered ? 'Yes' : 'No'}`,
-      ];
-      if (q.creationDate) stats.push(`**Asked:** ${q.creationDate}`);
-      if (q.lastActivityDate) stats.push(`**Active:** ${q.lastActivityDate}`);
-      appendClosureStats(stats, q);
-      lines.push(stats.join(' | '));
+      lines.push(questionStats(q));
       lines.push(`**Tags:** ${escapeMarkdownInline(q.tags.join(', '))}`);
       lines.push(`**Link:** ${markdownLink(q.link, q.link)}`);
       lines.push('');

@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "stackexchange-mcp-server",
   "version": "0.2.1",
-  "description": "Search Stack Exchange questions, fetch Q&A threads as markdown, look up tag FAQs and user profiles.",
+  "description": "Search Stack Exchange Q&A, read threads and edits, browse FAQs, top answerers and profiles.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",

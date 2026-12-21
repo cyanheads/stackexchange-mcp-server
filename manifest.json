@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "stackexchange-mcp-server",
   "version": "0.2.1",
-  "description": "Search Stack Exchange questions, fetch Q&A threads as markdown, look up tag FAQs and user profiles.",
+  "description": "Search Stack Exchange Q&A, read threads and edits, browse FAQs, top answerers and profiles.",
   "author": { "name": "cyanheads" },
   "repository": {
     "type": "git",

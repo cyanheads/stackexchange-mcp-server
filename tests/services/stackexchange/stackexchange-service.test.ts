@@ -1783,7 +1783,7 @@ describe('StackExchangeService.searchQuestions custom filter', () => {
    * The filter string pinned in stackexchange-service.ts. Asserted as a literal
    * so swapping it without re-minting against /filters/create fails loudly.
    */
-  const PINNED_SEARCH_FILTER = '!nHklukguOOJ2_O1n7UclKs';
+  const PINNED_SEARCH_FILTER = '!m9aa)9(5GUKgWVuYNp2gts';
 
   const emptySearch = { items: [], has_more: false, quota_remaining: 100, quota_max: 300 };
 

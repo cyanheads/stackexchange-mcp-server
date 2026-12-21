@@ -40,7 +40,8 @@ export interface SeAttempt {
 export function stackExchangeMethod(url: string): string {
   return new URL(url).pathname
     .replace(/^\/2\.3(?=\/)/, '')
-    .replace(/^\/(questions|answers|users)\/-?\d+(?:;-?\d+)*(?=\/|$)/, '/$1/{ids}')
+    .replace(/^\/(questions|answers|users|posts)\/-?\d+(?:;-?\d+)*(?=\/|$)/, '/$1/{ids}')
+    .replace(/^\/tags\/[^/]+\/top-answerers\/[^/]+$/, '/tags/{tag}/top-answerers/{period}')
     .replace(/^\/tags\/[^/]+(?=\/faq$)/, '/tags/{tag}');
 }
 

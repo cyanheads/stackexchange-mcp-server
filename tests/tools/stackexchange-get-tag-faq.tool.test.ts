@@ -53,7 +53,13 @@ const undatedFaqQuestion = (): NormalizedQuestion => ({
 });
 
 const makeFaqResult = (questions: NormalizedQuestion[] = [makeFaqQuestion()], hasMore = false) => ({
-  getTagFaq: vi.fn().mockResolvedValue({ questions, quotaRemaining: 250, quotaMax: 300, hasMore }),
+  getTagFaq: vi.fn(async ({ site }: { site: string }) => ({
+    questions,
+    quotaRemaining: 250,
+    quotaMax: 300,
+    hasMore,
+    siteUsed: site,
+  })),
 });
 
 beforeEach(() => {

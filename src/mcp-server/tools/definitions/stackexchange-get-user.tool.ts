@@ -38,7 +38,7 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       .string()
       .default('stackoverflow')
       .describe(
-        'Stack Exchange site the user ID belongs to — the apiSiteParameter (e.g. "stackoverflow", "superuser") or the site\'s domain (e.g. "superuser.com"). User IDs are per-site, so pass the site of the thread the authorUserId came from. Blank or omitted defaults to "stackoverflow". Call stackexchange_list_sites to discover valid values.',
+        'Stack Exchange site the user ID belongs to — the apiSiteParameter (e.g. "stackoverflow", "superuser") or the site\'s domain (e.g. "superuser.com"). User IDs are per-site, so pass the site of the thread the authorUserId came from. Blank or omitted defaults to "stackoverflow". A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
       ),
   }),
   output: z.object({
@@ -91,12 +91,19 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       ),
   }),
   enrichment: {
+    site: z
+      .string()
+      .optional()
+      .describe('Effective apiSiteParameter when a display name was resolved.'),
+    notice: z.string().optional().describe('Display name and the site selected for it.'),
     quotaRemaining: z.number().describe('Remaining API quota calls for the current day.'),
     quotaMax: z
       .number()
       .describe('Maximum API quota calls per day (300 keyless, ~10,000 with API key).'),
   },
   enrichmentTrailer: {
+    site: { label: 'Site' },
+    notice: { render: (value) => (value === undefined ? '' : `> ${escapeMarkdownInline(value)}`) },
     quotaRemaining: { label: 'Quota Remaining' },
     quotaMax: { label: 'Quota Max' },
   },
@@ -123,7 +130,7 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The provided site value is not a valid Stack Exchange network site identifier.',
       recovery:
-        'Call stackexchange_list_sites to discover valid site apiSiteParameter values and retry.',
+        'Call stackexchange_list_sites and retry with an apiSiteParameter or domain. A display name must match exactly one main site, ignoring case and whitespace differences.',
     },
     {
       reason: 'invalid_parameter',
@@ -148,7 +155,7 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       code: JsonRpcErrorCode.RateLimited,
       when: 'Stack Exchange returned an IP throttle, or the backoff for this API method exceeds the remaining time.',
       recovery:
-        'Wait the retryAfter seconds shown before retrying. A method backoff applies to that method across sites. HTTP 429 and throttle_violation apply to every method.',
+        'Wait the retryAfter seconds shown before retrying. A method backoff applies to that method across sites. HTTP 429 and throttle_violation apply to every method. An IP throttle lasting hours can indicate exhausted daily quota. A registered STACKEXCHANGE_API_KEY raises the default allowance to 10,000 requests per day.',
     },
     {
       reason: 'pacer_shed',
@@ -188,17 +195,21 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
 
     const site = input.site.trim() || 'stackoverflow';
     const svc = getStackExchangeService();
-    const { user, quotaRemaining, quotaMax } = await svc.getUser(
+    const { user, quotaRemaining, quotaMax, siteUsed, siteNotice } = await svc.getUser(
       { userId: input.userId, site },
       ctx,
     );
 
-    ctx.enrich({ quotaRemaining, quotaMax });
+    ctx.enrich({
+      quotaRemaining,
+      quotaMax,
+      ...(siteNotice && { site: siteUsed, notice: siteNotice }),
+    });
 
     ctx.log.info('Fetched SE user', {
       userId: user.userId,
       displayName: user.displayName,
-      site,
+      site: siteUsed,
     });
 
     return user;

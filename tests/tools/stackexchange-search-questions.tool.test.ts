@@ -52,13 +52,14 @@ const makeQuestion = (overrides: FixtureOverrides<NormalizedQuestion> = {}): Nor
   });
 
 const makeSearchResult = (questions: NormalizedQuestion[] = [makeQuestion()], hasMore = false) => ({
-  searchQuestions: vi.fn().mockResolvedValue({
+  searchQuestions: vi.fn(async ({ site }: { site: string }) => ({
+    siteUsed: site,
     questions,
     quotaRemaining: 250,
     quotaMax: 300,
     hasMore,
-    appliedSort: 'relevance',
-  }),
+    appliedSort: 'relevance' as const,
+  })),
 });
 
 beforeEach(() => {
