@@ -1,6 +1,6 @@
 # stackexchange-mcp-server - Directory Structure
 
-Generated on: 2026-11-22 01:12:49
+Generated on: 2026-12-21 04:39:30
 
 ```text
 stackexchange-mcp-server/
@@ -26,6 +26,7 @@ stackexchange-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
+│   ├── 0.3.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -155,17 +156,24 @@ stackexchange-mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── index.ts
+│   │       │   ├── stackexchange-get-post-revisions.tool.ts
 │   │       │   ├── stackexchange-get-tag-faq.tool.ts
 │   │       │   ├── stackexchange-get-thread.tool.ts
+│   │       │   ├── stackexchange-get-top-answerers.tool.ts
 │   │       │   ├── stackexchange-get-user.tool.ts
 │   │       │   ├── stackexchange-list-sites.tool.ts
 │   │       │   └── stackexchange-search-questions.tool.ts
-│   │       └── question-closure.ts
+│   │       ├── post-reference.ts
+│   │       ├── question-closure.ts
+│   │       ├── question-stats.ts
+│   │       └── revision-target.ts
 │   ├── services/
 │   │   └── stackexchange/
 │   │       ├── html-normalizer.ts
+│   │       ├── post-revision.ts
 │   │       ├── stackexchange-pacer.ts
 │   │       ├── stackexchange-service.ts
+│   │       ├── top-answerer.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -175,13 +183,16 @@ stackexchange-mcp-server/
 │   │   └── stackexchange/
 │   │       ├── html-normalizer.test.ts
 │   │       ├── pacing.test.ts
+│   │       ├── site-resolution.test.ts
 │   │       └── stackexchange-service.test.ts
 │   ├── tools/
 │   │   ├── error-contract.wire.test.ts
 │   │   ├── inline-markdown.contract.test.ts
 │   │   ├── question-closure.contract.test.ts
+│   │   ├── stackexchange-get-post-revisions.tool.test.ts
 │   │   ├── stackexchange-get-tag-faq.tool.test.ts
 │   │   ├── stackexchange-get-thread.tool.test.ts
+│   │   ├── stackexchange-get-top-answerers.tool.test.ts
 │   │   ├── stackexchange-get-user.tool.test.ts
 │   │   ├── stackexchange-list-sites.tool.test.ts
 │   │   ├── stackexchange-search-questions.tool.test.ts
@@ -209,6 +220,7 @@ stackexchange-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

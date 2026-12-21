@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "stackexchange-mcp-server",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Search Stack Exchange Q&A, read threads and edits, browse FAQs, top answerers and profiles.",
   "author": { "name": "cyanheads" },
   "repository": {

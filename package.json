@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/stackexchange-mcp-server",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "mcpName": "io.github.cyanheads/stackexchange-mcp-server",
   "description": "Search Stack Exchange questions, read Q&A threads and post revisions as Markdown, browse tag FAQs, find top answerers and look up profiles. STDIO or Streamable HTTP.",
   "type": "module",

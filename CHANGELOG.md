@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-20
+
+Read post revisions, find a tag’s top answerers and use site display names.
+
 ## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-11-21
 
 Follow question and answer links, page through threads, and find the originals of duplicate questions.
