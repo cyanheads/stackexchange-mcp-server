@@ -1,6 +1,6 @@
 # stackexchange-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 15:27:07
+Generated on: 2026-12-27 16:08:30
 
 ```text
 stackexchange-mcp-server/
@@ -27,6 +27,7 @@ stackexchange-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

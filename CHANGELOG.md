@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-27
+
+Read answers in batches, find users by display name and check each post’s license.
+
 ## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-20
 
 Read post revisions, find a tag’s top answerers and use site display names.
