@@ -7,7 +7,10 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getStackExchangeService } from '@/services/stackexchange/stackexchange-service.js';
+import { POST_ATTRIBUTION } from '../attribution.js';
+import { clampPageSize } from '../page-size.js';
 import { questionRow, questionStats } from '../question-stats.js';
+import { normalizeSite } from '../site-input.js';
 
 export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
   title: 'Get Stack Exchange Tag FAQ',
@@ -28,15 +31,16 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       .string()
       .default('stackoverflow')
       .describe(
-        'Stack Exchange site — the apiSiteParameter (e.g. "stackoverflow", "superuser") or the site\'s domain (e.g. "superuser.com"). Blank or omitted defaults to "stackoverflow". A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
+        'Stack Exchange site — the apiSiteParameter (e.g. "stackoverflow", "superuser"), HTTP(S) site URL or domain (e.g. "superuser.com"). Blank or omitted defaults to "stackoverflow". A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
       ),
     pageSize: z
       .number()
       .int()
       .min(1)
-      .max(30)
       .default(10)
-      .describe('Number of results to return (1–30, default 10).'),
+      .describe(
+        'Results per page (default 10). Values above 100 are reduced to 100 with a notice.',
+      ),
     page: z
       .number()
       .int()
@@ -44,7 +48,7 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       .default(1)
       .describe(
         'Page of results to return, 1-based (default 1). Page 2 with pageSize 10 returns results 11–20. ' +
-          'Each page costs one API quota unit on a recognized site (300/day without a key). Resolving a rejected display name adds requests. ' +
+          'One request per page (300/day without a key), plus display name resolution and tag checks on empty first pages. ' +
           'Without STACKEXCHANGE_API_KEY, Stack Exchange refuses any page above 25.',
       ),
   }),
@@ -66,11 +70,14 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       .describe('The 1-based page these results came from — 1 when the input omitted page.'),
     attribution: z
       .string()
-      .describe(
-        'Content license notice. Stack Exchange content is licensed under CC BY-SA 4.0 and requires attribution.',
-      ),
+      .describe('Contributor credit and guidance on licensing individual posts.'),
   }),
   enrichment: {
+    totalMatches: z
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('Matching questions reported by Stack Exchange across pages, when supplied.'),
     quotaRemaining: z.number().describe('Remaining API quota calls for the current day.'),
     quotaMax: z
       .number()
@@ -78,12 +85,10 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
     truncated: z.boolean().optional().describe('True when results were capped at pageSize.'),
     shown: z.number().optional().describe('Number of results returned.'),
     cap: z.number().optional().describe('The pageSize cap applied to this request.'),
-    notice: z
-      .string()
-      .optional()
-      .describe('Actionable guidance when results are empty or filtered.'),
+    notice: z.string().optional().describe('Site, page size, paging or empty-result guidance.'),
   },
   enrichmentTrailer: {
+    totalMatches: { label: 'Total matches' },
     notice: { render: (value) => (value === undefined ? '' : `> ${escapeMarkdownInline(value)}`) },
     quotaRemaining: { label: 'Quota Remaining' },
     quotaMax: { label: 'Quota Max' },
@@ -103,7 +108,7 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The provided site value is not a valid Stack Exchange network site identifier.',
       recovery:
-        'Call stackexchange_list_sites and retry with an apiSiteParameter or domain. A display name must match exactly one main site, ignoring case and whitespace differences.',
+        'Call stackexchange_list_sites and retry with an apiSiteParameter, domain or HTTP(S) site URL. A display name must match exactly one main site, ignoring case and whitespace differences.',
     },
     {
       reason: 'invalid_parameter',
@@ -111,7 +116,7 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'Stack Exchange rejected a request parameter and named the field rather than reporting a bad site.',
       recovery:
-        'Correct the parameter named in the error message — tag must be an exact tag name and pageSize must be 1–30.',
+        'Correct the parameter named in the error message — tag must be an exact tag name and pageSize must be a positive integer.',
     },
     {
       reason: 'quota_exceeded',
@@ -164,13 +169,17 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
   ],
 
   async handler(input, ctx) {
-    const tag = input.tag.trim();
-    if (!tag || tag === '.' || tag === '..')
+    const requestedTag = input.tag.trim();
+    if (!requestedTag || requestedTag === '.' || requestedTag === '..')
       throw ctx.fail('invalid_tag', 'A valid tag name is required.');
 
     const svc = getStackExchangeService();
+    const { size: pageSize, notice: sizeNotice } = clampPageSize(input.pageSize, 100);
     const {
       questions,
+      totalMatches,
+      tagNotice,
+      appliedTags,
       quotaRemaining,
       quotaMax,
       hasMore,
@@ -178,33 +187,31 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       siteNotice,
     } = await svc.getTagFaq(
       {
-        tag,
-        site: input.site.trim() || 'stackoverflow',
-        pageSize: input.pageSize,
+        tag: requestedTag,
+        site: normalizeSite(input.site) ?? 'stackoverflow',
+        pageSize,
         page: input.page,
       },
       ctx,
     );
 
-    ctx.enrich({ quotaRemaining, quotaMax });
+    const tag = appliedTags?.[0] ?? requestedTag;
+    ctx.enrich({ quotaRemaining, quotaMax, ...(totalMatches !== undefined && { totalMatches }) });
 
-    // The two notices are mutually exclusive — a filled page cannot be an empty
-    // one — and `truncated()` writes `notice` last-wins, so the branch is what
-    // keeps one from overwriting the other.
-    if (questions.length >= input.pageSize && hasMore) {
-      ctx.enrich.truncated({
-        shown: questions.length,
-        cap: input.pageSize,
-        guidance: `${siteNotice ? `${siteNotice} ` : ''}Showing page ${input.page}; Stack Exchange has more results. Request page ${input.page + 1} with the same tag and pageSize to continue — one API quota unit per page${siteNotice ? ` with site "${site}"` : ''}.`,
-      });
+    const notice = [sizeNotice, siteNotice, tagNotice].filter(Boolean).join(' ');
+    if (hasMore) {
+      const guidance = `${notice ? `${notice} ` : ''}Showing page ${input.page}${totalMatches === undefined ? '' : ` (${totalMatches} total matches)`}; Stack Exchange has more results. Request page ${input.page + 1} with the same tag and pageSize to continue — one API quota unit per page${siteNotice ? ` with site "${site}"` : ''}.`;
+      if (questions.length >= pageSize)
+        ctx.enrich.truncated({ shown: questions.length, cap: pageSize, guidance });
+      else ctx.enrich.notice(guidance);
     } else if (questions.length === 0) {
       const emptyNotice =
         input.page > 1
           ? `Page ${input.page} is past the end of the FAQ for tag "${tag}" on ${site}. Request a lower page.`
           : `No FAQ questions found for tag "${tag}" on ${site}. Verify the tag name or try a different site.`;
-      ctx.enrich.notice(siteNotice ? `${siteNotice} ${emptyNotice}` : emptyNotice);
-    } else if (siteNotice) {
-      ctx.enrich.notice(siteNotice);
+      ctx.enrich.notice(notice ? `${notice} ${emptyNotice}` : emptyNotice);
+    } else if (notice) {
+      ctx.enrich.notice(notice);
     }
 
     ctx.log.info('Fetched SE tag FAQ', {
@@ -219,8 +226,7 @@ export const stackexchangeGetTagFaq = tool('stackexchange_get_tag_faq', {
       tag,
       site,
       page: input.page,
-      attribution:
-        'Stack Exchange Network — content licensed under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)',
+      attribution: POST_ATTRIBUTION,
     };
   },
 

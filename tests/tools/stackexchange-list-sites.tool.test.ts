@@ -69,6 +69,88 @@ beforeEach(() => {
 // Handler tests
 // ---------------------------------------------------------------------------
 describe('stackexchangeListSites handler', () => {
+  it.each([
+    ['русский', 'rus'],
+    ['スタック', 'ja.stackoverflow'],
+    ['русском', 'ru.stackoverflow'],
+    ['português', 'pt.stackoverflow'],
+  ])('matches the Unicode terms in %s', async (filter, parameter) => {
+    const records = [
+      ['Русский язык', 'rus'],
+      ['スタック・オーバーフロー', 'ja.stackoverflow'],
+      ['Stack Overflow на русском', 'ru.stackoverflow'],
+      ['Stack Overflow em Português', 'pt.stackoverflow'],
+    ] as const;
+    mockService(
+      makeSitesResult(
+        records.map(([name, apiSiteParameter]) => ({
+          name,
+          apiSiteParameter,
+          siteUrl: 'https://example.com',
+        })),
+      ),
+    );
+    const result = await stackexchangeListSites.handler(
+      stackexchangeListSites.input.parse({ filter }),
+      contractCtx(),
+    );
+    expect(result.sites.map((s) => s.apiSiteParameter)).toEqual([parameter]);
+  });
+
+  it('refuses punctuation before reading the catalog', async () => {
+    const svc = makeSitesResult();
+    mockService(svc);
+    await expect(
+      stackexchangeListSites.handler(
+        stackexchangeListSites.input.parse({ filter: '???' }),
+        contractCtx(),
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_filter' } });
+    expect(svc.getSites).not.toHaveBeenCalled();
+  });
+
+  it.each([{ limit: 0 }, { limit: -1 }, { limit: 1.1 }, { offset: -1 }, { offset: 1.5 }])(
+    'rejects invalid page bounds %j',
+    (input) => {
+      expect(stackexchangeListSites.input.safeParse(input).success).toBe(false);
+    },
+  );
+
+  it('filters before paging and keeps the default, clamped, final and past-end pages distinct', async () => {
+    const rows = Array.from({ length: 1003 }, (_, index) => ({
+      name: `Community ${index}`,
+      apiSiteParameter: `site${index}`,
+      siteUrl: 'https://example.org',
+      siteType: index === 1 ? 'meta_site' : 'main_site',
+    }));
+    mockService(makeSitesResult(rows));
+    const read = async (input: { limit?: number; offset?: number }) => {
+      const ctx = contractCtx();
+      const notices = vi.spyOn(ctx.enrich, 'notice');
+      const result = await stackexchangeListSites.handler(
+        stackexchangeListSites.input.parse({ filter: 'community', ...input }),
+        ctx,
+      );
+      const formatted = stackexchangeListSites.format!(result);
+      return { result, formatted, notice: notices.mock.calls[0]?.[0] };
+    };
+    const first = await read({});
+    expect(first.result).toMatchObject({ totalCount: 25, totalMatches: 1002, nextOffset: 25 });
+    expect(first.result.sites.at(-1)?.apiSiteParameter).toBe('site25');
+    expect(first.notice).toContain('25');
+    expect(JSON.stringify(first.formatted)).toContain('1002');
+    const large = await read({ limit: 1500, offset: 1 });
+    expect(large.result).toMatchObject({ totalCount: 1000, totalMatches: 1002, nextOffset: 1001 });
+    expect(large.notice).toContain('1000');
+    expect(large.notice).toContain('meta');
+    const last = await read({ limit: 1, offset: 1001 });
+    expect(last.result.sites[0]?.apiSiteParameter).toBe('site1002');
+    expect(last.result).not.toHaveProperty('nextOffset');
+    const past = await read({ offset: 1002 });
+    expect(past.result).toMatchObject({ sites: [], totalMatches: 1002, totalCount: 0 });
+    expect(past.notice).toContain('past');
+    expect(JSON.stringify(past.formatted)).not.toContain('No sites matched');
+  });
   it('returns all sites when no filter is provided', async () => {
     mockService(makeSitesResult());
     const ctx = contractCtx();
@@ -162,7 +244,7 @@ describe('stackexchangeListSites handler', () => {
 // ---------------------------------------------------------------------------
 describe('stackexchangeListSites format', () => {
   it('renders site count, name, apiSiteParameter, and URL', () => {
-    const output = { sites: SITES, totalCount: SITES.length };
+    const output = { sites: SITES, totalCount: SITES.length, totalMatches: SITES.length };
     const blocks = stackexchangeListSites.format!(output);
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('4 sites');
@@ -172,7 +254,7 @@ describe('stackexchangeListSites format', () => {
   });
 
   it('renders audience when present', () => {
-    const output = { sites: SITES, totalCount: SITES.length };
+    const output = { sites: SITES, totalCount: SITES.length, totalMatches: SITES.length };
     const blocks = stackexchangeListSites.format!(output);
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('professional and enthusiast programmers');
@@ -182,7 +264,7 @@ describe('stackexchangeListSites format', () => {
     const sparseSites: NormalizedSite[] = [
       { name: 'Ask Ubuntu', apiSiteParameter: 'askubuntu', siteUrl: 'https://askubuntu.com' },
     ];
-    const output = { sites: sparseSites, totalCount: 1 };
+    const output = { sites: sparseSites, totalCount: 1, totalMatches: 1 };
     const blocks = stackexchangeListSites.format!(output);
     const text = (blocks[0] as { text: string }).text;
     expect(text).not.toContain('undefined');
@@ -190,14 +272,14 @@ describe('stackexchangeListSites format', () => {
   });
 
   it('renders "No sites matched" for empty result', () => {
-    const output = { sites: [], totalCount: 0 };
+    const output = { sites: [], totalCount: 0, totalMatches: 0 };
     const blocks = stackexchangeListSites.format!(output);
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('No sites matched');
   });
 
   it('uses singular "site" for totalCount of 1', () => {
-    const output = { sites: [SITES[0]!], totalCount: 1 };
+    const output = { sites: [SITES[0]!], totalCount: 1, totalMatches: 1 };
     const blocks = stackexchangeListSites.format!(output);
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('1 site');

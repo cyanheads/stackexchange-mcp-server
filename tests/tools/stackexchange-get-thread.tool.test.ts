@@ -8,7 +8,7 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { stackexchangeGetThread } from '@/mcp-server/tools/definitions/stackexchange-get-thread.tool.js';
 import { normalizeHtml } from '@/services/stackexchange/html-normalizer.js';
@@ -57,8 +57,10 @@ const makeAnswer = (overrides: FixtureOverrides<NormalizedAnswer> = {}): Normali
     ...overrides,
   });
 
-const makeThread = (overrides: FixtureOverrides<NormalizedThread> = {}): NormalizedThread =>
-  withoutUndefined<NormalizedThread>({
+type ThreadOutput = NormalizedThread & { attribution: string };
+const makeThread = (overrides: FixtureOverrides<NormalizedThread> = {}): ThreadOutput =>
+  withoutUndefined<ThreadOutput>({
+    attribution: 'Credit contributors under the license on each post.',
     questionId: 11227809,
     title: 'Why is processing a sorted array faster?',
     link: 'https://stackoverflow.com/questions/11227809',
@@ -89,7 +91,7 @@ const makeComment = (overrides: FixtureOverrides<NormalizedComment> = {}): Norma
   });
 
 /** A service stand-in that reads every thread from the site it was asked for. */
-const makeThreadResult = (thread = makeThread(), answersHaveMore = false) => ({
+const makeThreadResult = (thread: NormalizedThread = makeThread(), answersHaveMore = false) => ({
   getThread: vi.fn(async (opts: { site: string }) => ({
     thread,
     answersHaveMore,
@@ -102,7 +104,7 @@ const makeThreadResult = (thread = makeThread(), answersHaveMore = false) => ({
 });
 
 /** The rendered `content[]` surface for one thread. */
-const rendered = (thread: NormalizedThread): string =>
+const rendered = (thread: ThreadOutput): string =>
   (stackexchangeGetThread.format!(thread)[0] as { text: string }).text;
 
 beforeEach(() => {
@@ -113,6 +115,41 @@ beforeEach(() => {
 // Handler tests
 // ---------------------------------------------------------------------------
 describe('stackexchangeGetThread handler', () => {
+  it('uses the applied votes size for continuation and compares only URL hosts', async () => {
+    const svc = makeThreadResult(makeThread(), true);
+    mockService(svc);
+    const result = await runToolContract(stackexchangeGetThread, {
+      questionIdOrUrl: 'https://stackoverflow.com/q/11227809',
+      site: ' https://www.stackoverflow.com.:443/questions ',
+      maxAnswers: 120,
+      answersPage: 2,
+    });
+    expect(svc.getThread).toHaveBeenCalledWith(
+      expect.objectContaining({ maxAnswers: 100, answersPage: 2, site: 'stackoverflow.com' }),
+      expect.anything(),
+    );
+    expect(svc.getThread.mock.calls[0]?.[0]).not.toHaveProperty('fallbackSite');
+    expect(result.structuredContent).not.toHaveProperty('siteConflict');
+    expect(result.structuredContent).toMatchObject({ cap: 100, nextAnswersPage: 3 });
+    for (const surface of [result.structuredContent, result.content]) {
+      expect(JSON.stringify(surface)).toMatch(
+        /maxAnswers at 100.*Reduced maxAnswers from 120 to 100/,
+      );
+    }
+  });
+
+  it('keeps only the fallback hostname in the request and conflict', async () => {
+    const svc = makeThreadResult();
+    mockService(svc);
+    const result = await runToolContract(stackexchangeGetThread, {
+      questionIdOrUrl: 'https://stackoverflow.com/q/11227809',
+      site: 'https://name:private@arqade.com/path?key=private',
+    });
+    expect(svc.getThread.mock.calls[0]?.[0]).toMatchObject({ fallbackSite: 'arqade.com' });
+    expect(result.structuredContent).toMatchObject({ siteConflict: { site: 'arqade.com' } });
+    expect(JSON.stringify(result)).not.toContain('private');
+  });
+
   it('fetches thread by numeric ID string', async () => {
     mockService(makeThreadResult());
     const ctx = createMockContext({ errors: stackexchangeGetThread.errors });
@@ -339,7 +376,7 @@ describe('stackexchangeGetThread format', () => {
     expect(text).toContain('No answers yet');
   });
 
-  it('renders author attribution (name + link) per CC BY-SA 4.0', () => {
+  it('renders author attribution with name and link', () => {
     const thread = makeThread();
     const blocks = stackexchangeGetThread.format!(thread);
     const text = (blocks[0] as { text: string }).text;
@@ -364,11 +401,12 @@ describe('stackexchangeGetThread format', () => {
     expect(textWithout).not.toContain('SUser');
   });
 
-  it('includes CC BY-SA 4.0 attribution footer', () => {
+  it('credits the contributors without overriding per-post licenses', () => {
     const thread = makeThread();
     const blocks = stackexchangeGetThread.format!(thread);
     const text = (blocks[0] as { text: string }).text;
-    expect(text).toContain('CC BY-SA 4.0');
+    expect(text).toContain('Credit contributors under the license on each post.');
+    expect(text).not.toContain('CC BY-SA 4.0');
   });
 
   it('renders accepted answer ID when present', () => {
@@ -450,7 +488,7 @@ describe('stackexchangeGetThread format of normalized bodies', () => {
       ],
     });
     const text = (stackexchangeGetThread.format!(thread)[0] as { text: string }).text;
-    expect(text).toContain('Use the <div> element.');
+    expect(text).toContain('Use the \\<div> element.');
     expect(text).toContain('- outer\n  - inner');
     expect(text).toContain('| Method | Time |\n| --- | --- |\n| sorted | 1.93s |');
   });

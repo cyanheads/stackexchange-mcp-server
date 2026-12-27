@@ -10,8 +10,11 @@ import {
   COMMENTS_PAGE_SIZE,
   getStackExchangeService,
 } from '@/services/stackexchange/stackexchange-service.js';
+import { POST_ATTRIBUTION } from '../attribution.js';
+import { clampPageSize } from '../page-size.js';
 import { bareHost, parseQuestionIdOrUrl, siteParameterOf } from '../post-reference.js';
 import { appendClosureStats, closureFields } from '../question-closure.js';
+import { normalizeSite } from '../site-input.js';
 
 /** The site a numeric question ID is read from when the caller names none. */
 const DEFAULT_SITE = 'stackoverflow';
@@ -23,7 +26,7 @@ const DEFAULT_SITE = 'stackoverflow';
  * current parameter — `arqade.com` with `gaming` — still counts as a match.
  */
 function namesSameSite(site: string, urlHost: string, link: string): boolean {
-  const value = bareHost(site.trim());
+  const value = bareHost(site);
   const linkHostname = URL.parse(link)?.hostname;
   const linkHost = linkHostname ? bareHost(linkHostname) : undefined;
   return (
@@ -32,10 +35,39 @@ function namesSameSite(site: string, urlHost: string, link: string): boolean {
   );
 }
 
+const contentLicense = z.string().optional().describe('License reported for this contribution.');
+const postFields = {
+  contentLicense,
+  lastEditDate: z
+    .string()
+    .optional()
+    .describe('ISO 8601 time of the last reported edit, independent of other activity.'),
+  lockedDate: z.string().optional().describe('ISO 8601 time the post was locked.'),
+  communityOwnedDate: z
+    .string()
+    .optional()
+    .describe('ISO 8601 time the post became community wiki.'),
+};
+
+function appendPostStats(
+  parts: string[],
+  post: { [K in keyof typeof postFields]?: string | undefined },
+) {
+  if (post.lastEditDate) parts.push(`**Edited:** ${post.lastEditDate}`);
+  if (post.lockedDate) parts.push(`**Locked:** ${post.lockedDate}`);
+  if (post.communityOwnedDate) parts.push(`**Community wiki since:** ${post.communityOwnedDate}`);
+  if (post.contentLicense) parts.push(`**License:** ${escapeMarkdownInline(post.contentLicense)}`);
+}
+
 /** One comment hanging off a question or an answer. */
 const commentSchema = z
   .object({
     commentId: z.number().int().describe('Numeric comment ID.'),
+    contentLicense,
+    authorUserId: z
+      .int()
+      .optional()
+      .describe('Comment author ID for stackexchange_get_user on this site.'),
     score: z.number().int().describe('Comment score — comments can score below zero.'),
     bodyMarkdown: z.string().describe('Comment body normalized from HTML to markdown.'),
     authorName: z.string().optional().describe('Comment author display name when available.'),
@@ -66,7 +98,7 @@ const commentsDescription = (post: string) =>
 export const stackexchangeGetThread = tool('stackexchange_get_thread', {
   title: 'Get Stack Exchange Q&A Thread',
   description:
-    'Fetch a Stack Exchange question and a page of answers, accepted first then by score, with Markdown bodies and attribution. Accepts a question ID, a full question URL, or a Share URL like "https://stackoverflow.com/q/11227809" or "https://stackoverflow.com/a/11227902". Use answersPage to continue and includeComments to read corrections and follow-up discussion.',
+    'Fetch a Stack Exchange question and a page of answers, accepted first then by score, with Markdown bodies and attribution. Accepts a question or answer ID, a full question URL, or a Share URL like "https://stackoverflow.com/q/11227809" or "https://stackoverflow.com/a/11227902". Use answersPage to continue and includeComments to read corrections and follow-up discussion.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -74,24 +106,26 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
   },
   input: z.object({
     questionIdOrUrl: z
-      .string()
+      .union([
+        z.string().describe('Post ID or URL.'),
+        z.int().positive().describe('Numeric question or answer ID.'),
+      ])
       .describe(
-        'Numeric question ID or a Stack Exchange question or answer URL (/questions/, /q/, or /a/). A URL supplies its site. If its host is unknown to Stack Exchange, the tool uses the explicit site when provided and otherwise reports invalid_site.',
+        'Question or answer ID, or a Stack Exchange post URL (/questions/, /q/, or /a/). Bare IDs are checked as questions first. A URL supplies its site. If its host is unknown to Stack Exchange, the tool uses the explicit site when provided and otherwise reports invalid_site.',
       ),
     site: z
       .string()
       .optional()
       .describe(
-        'Stack Exchange site a numeric question ID belongs to — the apiSiteParameter (e.g. "stackoverflow", "unix") or the site\'s domain (e.g. "unix.stackexchange.com"). Defaults to "stackoverflow". Not needed with a URL, which names its own site: a site naming a different one is ignored, or used when the URL host is not a Stack Exchange site, and either way reported as siteConflict. A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
+        'Stack Exchange site a numeric question or answer ID belongs to — the apiSiteParameter (e.g. "stackoverflow", "unix"), HTTP(S) site URL or domain (e.g. "unix.stackexchange.com"). Defaults to "stackoverflow". Not needed with a URL, which names its own site: a site naming a different one is ignored, or used when the URL host is not a Stack Exchange site, and either way reported as siteConflict. A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
       ),
     maxAnswers: z
       .number()
       .int()
       .min(1)
-      .max(100)
       .default(10)
       .describe(
-        'Votes page size (1–100, default 10). The linked answer and the first page’s accepted answer can add items beyond this size.',
+        'Votes page size (default 10). Values above 100 are reduced to 100 with a notice. The linked answer and the first page’s accepted answer can add items beyond this size.',
       ),
     answersPage: z
       .number()
@@ -116,6 +150,10 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
   }),
   output: z.object({
     ...closureFields,
+    ...postFields,
+    attribution: z
+      .string()
+      .describe('Contributor credit and guidance on individual post licenses.'),
     duplicateOf: z
       .array(
         z
@@ -127,7 +165,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
               .number()
               .int()
               .optional()
-              .describe('Accepted answer ID when reported.'),
+              .describe('Accepted answer ID for stackexchange_get_answers when reported.'),
           })
           .describe('A question identified by Stack Exchange as an original of this duplicate.'),
       )
@@ -172,7 +210,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
       .number()
       .int()
       .optional()
-      .describe('ID of the accepted answer when one exists.'),
+      .describe('ID of the accepted answer when one exists. Pass it to stackexchange_get_answers.'),
     creationDate: z
       .string()
       .optional()
@@ -195,6 +233,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
         z
           .object({
             answerId: z.number().int().describe('Numeric answer ID.'),
+            ...postFields,
             score: z.number().int().describe('Answer score (upvotes minus downvotes).'),
             isAccepted: z.boolean().describe('True when this is the accepted answer.'),
             bodyMarkdown: z.string().describe('Answer body normalized from HTML to markdown.'),
@@ -276,7 +315,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
     notice: z
       .string()
       .optional()
-      .describe('How to continue the answer page or which linked content could not be read.'),
+      .describe('Site, applied page size, continuation or linked content guidance.'),
     siteConflict: z
       .object({
         resolvedBy: z
@@ -285,7 +324,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
             'Which one the question was read from: "url_host" when site was ignored in favor of the URL\'s own site, "site" when the URL host is not a Stack Exchange site and site was used instead.',
           ),
         urlHost: z.string().describe('Host of the question URL.'),
-        site: z.string().describe('The site value passed.'),
+        site: z.string().describe('Explicit site value, reduced to its host for a site URL.'),
       })
       .optional()
       .describe(
@@ -326,9 +365,9 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
       reason: 'question_not_found',
       thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The question lookup returns an empty result set — SE returns HTTP 200 with no items for unknown question IDs rather than 404.',
+      when: 'The question is unavailable or a bare ID matched neither a question nor an answer on this site.',
       recovery:
-        'Verify the question ID or run stackexchange_search_questions to find a valid question ID.',
+        'Verify the site and question or answer ID, or use stackexchange_search_questions to find a question ID.',
     },
     {
       reason: 'answer_not_found',
@@ -358,7 +397,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The input has no recognized question ID or post URL, or Stack Exchange refused the ID.',
-      recovery: 'Provide a numeric question ID or a valid Stack Exchange question or answer URL.',
+      recovery: 'Provide a numeric question or answer ID or a valid Stack Exchange post URL.',
     },
     {
       reason: 'invalid_parameter',
@@ -366,7 +405,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'Stack Exchange rejected a request parameter other than the question ID, and named the field.',
       recovery:
-        'Correct the parameter named in the error message — maxAnswers must be 1–100 and site must match the question.',
+        'Correct the parameter named in the error message — maxAnswers must be a positive integer and site must match the question.',
     },
     {
       reason: 'quota_exceeded',
@@ -411,24 +450,29 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
   ],
 
   async handler(input, ctx) {
-    const parsed = parseQuestionIdOrUrl(input.questionIdOrUrl);
+    const referenceText = String(input.questionIdOrUrl).trim();
+    const parsed = parseQuestionIdOrUrl(referenceText);
     if (parsed === null) {
       throw ctx.fail(
         'invalid_id_or_url',
-        `Cannot parse "${input.questionIdOrUrl}" as a question ID or a Stack Exchange question URL.`,
-        { input: input.questionIdOrUrl },
+        'Cannot parse a question or answer ID from the supplied post reference.',
       );
     }
     const { host, ...reference } = parsed;
 
     // A blank site from a form-based client is unset. `site` is optional rather
     // than defaulted so an omitted value is never reported as a siteConflict.
-    const requestedSite = input.site?.trim() ? input.site : undefined;
+    const requestedSite = normalizeSite(input.site);
+    const { size: maxAnswers, notice: sizeNotice } = clampPageSize(
+      input.maxAnswers,
+      100,
+      'maxAnswers',
+    );
     const site = host ?? requestedSite ?? DEFAULT_SITE;
     // A host Stack Exchange does not know (a translation proxy) falls back to the
     // caller's own site — the request 0.1.17 sent. Without one it stays invalid_site.
     const fallbackSite =
-      host && requestedSite !== undefined && bareHost(requestedSite.trim()) !== host
+      host && requestedSite !== undefined && bareHost(requestedSite) !== host
         ? requestedSite
         : undefined;
 
@@ -443,13 +487,15 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
       questionCommentsHaveMore,
       answerCommentsHaveMore,
       linkedLookupFailed,
+      resolvedAnswerId,
     } = await svc.getThread(
       {
         ...reference,
+        ...(/^\d+$/.test(referenceText) && { bareId: true }),
         site,
         ...(host && { siteFromUrl: true }),
         ...(fallbackSite !== undefined ? { fallbackSite } : {}),
-        maxAnswers: input.maxAnswers,
+        maxAnswers,
         answersPage: input.answersPage,
         commentsPage: input.commentsPage,
         includeComments: input.includeComments,
@@ -481,7 +527,14 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
       ...(siteConflict ? { siteConflict } : {}),
     });
     const linkedNotice = [
+      sizeNotice,
       siteNotice,
+      resolvedAnswerId !== undefined
+        ? `Answer ${resolvedAnswerId} belongs to question ${thread.questionId}. Its thread is shown here.`
+        : '',
+      thread.migratedTo
+        ? `Read the migrated question on ${thread.migratedTo.site} with question ID ${thread.migratedTo.questionId}.`
+        : '',
       linkedLookupFailed
         ? `Could not read the linked answer${linkedLookupFailed === 'comments' ? '’s comments' : ''} from Stack Exchange.`
         : '',
@@ -489,10 +542,10 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
       .filter(Boolean)
       .join(' ');
     if (answersHaveMore) {
-      const continuation = `Continue with answersPage: ${input.answersPage + 1} and keep maxAnswers at ${input.maxAnswers}.`;
+      const continuation = `Continue with answersPage: ${input.answersPage + 1} and keep maxAnswers at ${maxAnswers}.`;
       ctx.enrich.truncated({
         shown: thread.answers.length,
-        cap: input.maxAnswers,
+        cap: maxAnswers,
         guidance: linkedNotice ? `${continuation} ${linkedNotice}` : continuation,
       });
     } else if (linkedNotice) {
@@ -508,6 +561,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
 
     return {
       ...thread,
+      attribution: POST_ATTRIBUTION,
       ...(input.answersPage > 1 ? { answersPage: input.answersPage } : {}),
       ...(input.includeComments && input.commentsPage > 1
         ? { commentsPage: input.commentsPage }
@@ -562,6 +616,8 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
           );
         }
         if (c.creationDate) parts.push(c.creationDate);
+        if (c.authorUserId !== undefined) parts.push(`user_id: ${c.authorUserId}`);
+        if (c.contentLicense) parts.push(escapeMarkdownInline(c.contentLicense));
         parts.push(`comment ${c.commentId}`);
         lines.push(`  - ${parts.join(' · ')}: ${c.bodyMarkdown}`);
       }
@@ -581,6 +637,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
     if (result.creationDate) statParts.push(`**Asked:** ${result.creationDate}`);
     if (result.lastActivityDate) statParts.push(`**Active:** ${result.lastActivityDate}`);
     appendClosureStats(statParts, result);
+    appendPostStats(statParts, result);
     lines.push(statParts.join(' | '));
     if (result.duplicateOf !== undefined) {
       lines.push(`**Duplicate of (${result.duplicateOf.length}):**`);
@@ -618,9 +675,11 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
     // Answers
     if (result.answers.length === 0) {
       lines.push(
-        result.answersPage === undefined
-          ? '*No answers yet.*'
-          : `*No answers on page ${result.answersPage}.*`,
+        result.answersPage !== undefined
+          ? `*No answers on page ${result.answersPage}.*`
+          : result.migratedTo
+            ? '*No answers on the original site.*'
+            : '*No answers yet.*',
       );
     } else {
       lines.push(`---\n\n## Answers (${result.answers.length})`);
@@ -629,8 +688,8 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
         const acceptedBadge = a.isAccepted ? ' ✓ Accepted' : '';
         lines.push(`### Answer ${a.answerId}${acceptedBadge}`);
 
-        // Attribution per CC BY-SA 4.0
         const attrParts: string[] = [`**Score:** ${a.score}`];
+        appendPostStats(attrParts, a);
         if (a.creationDate) attrParts.push(`**Posted:** ${a.creationDate}`);
         if (a.lastActivityDate) attrParts.push(`**Active:** ${a.lastActivityDate}`);
         if (a.authorName) {
@@ -651,9 +710,7 @@ export const stackexchangeGetThread = tool('stackexchange_get_thread', {
       }
     }
 
-    lines.push(
-      `---\n*Content licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)*`,
-    );
+    lines.push(`---\n*${result.attribution}*`);
 
     return [{ type: 'text', text: lines.join('\n') }];
   },

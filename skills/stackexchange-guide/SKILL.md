@@ -3,74 +3,92 @@ name: stackexchange-guide
 description: Find, read, and cite Stack Overflow and other Stack Exchange answers with the stackexchange_* tools — resolving site and IDs from URLs, search syntax for error messages and tags, choosing which answer to trust, tracing edits, finding top answerers, vetting an author, and budgeting the daily API quota. Use when answering from Stack Exchange content, quoting an answer, or checking who wrote one.
 license: Apache-2.0
 metadata:
-  author: cyanheads
-  version: "1.2"
+  author: "cyanheads"
+  version: "1.3"
 ---
 
 ## Scope
 
-Live, read-only Stack Exchange API v2.3 across the network: Stack Overflow, Super User, Server Fault, Unix & Linux, Mathematics, TeX, and the rest. Question search, full threads with answers and optional comments, post revisions, tag FAQs, top answerers and user profiles. Every call targets one site; there is no network-wide search, so a question that could live on several sites takes one search per site.
-
-Reach for it for community answers: error messages, how-to and practice questions, what a tag's community treats as canonical. Not for official documentation or changelogs, not for behavior newer than the answers you find, and not for anything outside the Stack Exchange network.
+Use the read-only Stack Exchange API for community answers, troubleshooting and discussion. Check current documentation for behavior newer than the answers you find. Search one site at a time.
 
 ## Identifiers
 
-Every ID is scoped to its site. The same number on another site is a different post or account, or nothing, so carry the site alongside every ID.
+Carry the site with every post and user ID. The same number can identify an unrelated record on another site.
 
-| Identifier | Where it comes from |
+| Identifier | Where to get it |
 |:--|:--|
-| site | `apiSiteParameter` from `stackexchange_list_sites`, or the host of a Stack Exchange URL passed as-is (`unix.stackexchange.com`), which skips the list call |
-| question ID | Search and tag FAQ rows, a thread’s `duplicateOf` entries, or the number after `/questions/` or `/q/` in a URL |
-| answer ID | `acceptedAnswerId` in search and FAQ results, or `answerId` in `stackexchange_get_thread`. A true `isAnswered` alone can mean a positive-scoring answer without acceptance. Pass `https://<site host>/a/<answerId>` directly to read the parent question and the linked answer |
-| user ID | `authorUserId` on a thread’s question and answers, `editorUserId` on a revision, or `userId` in a tag ranking. Use the site ID for profiles, never the network `accountId`. Comments carry only `authorLink`, whose path is `/users/<id>/<name>`. Deleted and anonymous authors have no ID and cannot be looked up |
-| tag | `tags` on any question, or a user's `topTags`. stackexchange_get_tag_faq resolves a tag synonym (`js` → `javascript`) |
+| Site | `apiSiteParameter` or `siteUrl` from `stackexchange_list_sites`. A domain works too. An HTTP(S) site URL contributes only its hostname. |
+| Question | `questionId` from search, tag FAQs, answer rows or a thread’s `duplicateOf` entries. Question links use `/questions/` or `/q/`. |
+| Answer | `acceptedAnswerId` on a question or `answerId` from a thread or profile’s `topAnswers`. A Share link uses `/a/`. |
+| User | `authorUserId` on a question, answer or comment, `editorUserId` on a revision, or `userId` from a ranking or name search. A network `accountId` cannot identify a site profile. |
+| Tag | A question’s `tags` or a user’s `topTags`. Reuse the canonical tag in a synonym notice on later pages. |
 
 ## Gates
 
-- **A question URL carries its site; a bare ID does not.** Pass a full URL to stackexchange_get_thread and leave `site` out: the question is read from the URL's host. A `site` naming a different site is ignored; a URL whose host is not a Stack Exchange site, such as a translation proxy, is read from `site` when you pass one and fails with `invalid_site` when you don't. `siteConflict` in the response says which of the two was used. A bare question ID is read from `site`, which defaults to `stackoverflow`, so an ID from any other site needs its `site`; without it the call returns an unrelated question, or `question_not_found`.
-- **Prefer a site parameter or host.** If the API rejects a site such as `Ask Ubuntu`, the server looks for an exact main-site display name, ignoring case and whitespace differences. Reuse the parameter in the notice. Use `stackexchange_list_sites` for ambiguous names or meta sites.
-- **Look a user up on the site they posted on.** A Stack Overflow user ID sent with another site returns `user_not_found` or a different account.
-- **Don't present `answers[0]` as the top answer.** The accepted answer comes first because the asker chose it; the rest follow by score, so a higher-voted answer can sit below it. Compare scores and dates, and say which one you are quoting: accepted, highest-voted, or both.
-- **Check dates before relaying advice.** Every question and answer carries `creationDate` and `lastActivityDate`. When an answer predates the version the user is on, fetch the thread with comments, where corrections usually land, before relying on it.
-- **Attribute what you quote.** Name the author, link the post and retain the license. For a historical edit, check the revision’s `contentLicense` when present and credit the editor for their changes.
-- **Follow a duplicate to its originals.** Open the closed question with `stackexchange_get_thread`. Pass each `duplicateOf[].questionId` back with the same `site` to read and attribute the original answers.
+- **Choose the site before sending bare IDs.** The default is `stackoverflow`. Pass a full post URL without `site` to use its host. If Stack Exchange rejects a proxy host, supply the original site explicitly. Check `siteConflict` on a thread or the notice on a batch for the site used.
+- **Keep one domain per answer or revision batch.** When mixing URLs with IDs, omit `site` or use the matching host or parameter. For `mixed_sites`, split by domain or use bare IDs with one verified site.
+- **Resolve uncertain names.** A rejected site name must match one main site exactly after case and whitespace normalization. On `invalid_site`, search `stackexchange_list_sites` by name, parameter or audience, including non-Latin words. Add `meta` for discussion sites. Follow `nextOffset` with the same filter. A partial catalog cannot establish absence.
+- **Verify identities.** Even one result from `stackexchange_find_users` can be a substring match. Compare profile links before choosing. Names can change or repeat. Narrow a long list with more of the name.
+- **Compare scores and dates.** `isAnswered` can be true without acceptance. The accepted answer appears first when present, even if another answer scored higher. Check `lastEditDate` independently of `lastActivityDate`. Look for corrections in comments when advice predates the relevant version. Treat omitted edit, lock and community ownership dates as unknown.
+- **Check the destination.** Open `duplicateOf[].questionId` on the same site. For a migration, open `migratedTo.link` on the other site. A closure reason alone cannot identify the destination.
+- **Credit contributors.** Name the author when available, link the post and retain its reported `contentLicense`. Licenses can differ between a question, answers, comments and revisions. Credit editors for changes you quote.
 
-## Quota
+## Core chain
 
-Without a key the API allows 300 requests a day per IP address, shared with every other client on that address (on a hosted deployment, every user of it); a key raises it to about 10,000. Every successful response reports `quotaRemaining`. The table assumes a recognized site and no retries. Resolving a rejected display name adds a catalog walk unless cached, then a retry on a unique match.
+For an error message, strip paths, variable names and line numbers. Search with `stackexchange_search_questions` and the relevant language or framework tag. Open a promising `questionId` with `stackexchange_get_thread` on the same site. Compare the accepted and highest-scoring answers before quoting either.
 
-| Call | Requests |
-|:--|:--|
-| stackexchange_search_questions, stackexchange_get_tag_faq, stackexchange_get_top_answerers, stackexchange_get_post_revisions | 1 per page |
-| stackexchange_get_thread | One question request and one answers page. A short answer link first resolves its answer. A missing accepted answer on page 1 or a linked answer outside the page can require an additional lookup. Comments add a question request and one request per answer-ID batch |
-| stackexchange_get_user | 2 |
-| stackexchange_list_sites | 1 per 100 network sites, about 4 per call |
-
-Skip stackexchange_list_sites whenever a URL or a known `apiSiteParameter` gives you the site. An answer's `authorReputation` comes with the thread, so call stackexchange_get_user only when you need top tags, badges, or activity dates.
-
-Stack Exchange can ask the server to wait before calling one API method again. Other methods can still run. HTTP 429 and `throttle_violation` apply across methods. For `throttled` or `pacer_shed`, wait the `retryAfter` seconds shown before retrying the call. An IP throttle lasting hours can indicate that the daily quota is spent. A registered `STACKEXCHANGE_API_KEY` raises the default allowance to 10,000 requests per day.
-
-## Search syntax
-
-stackexchange_search_questions matches its query against questions with an algorithm Stack Exchange does not document. Observed behavior:
-
-- `[tag]` inside the query filters by that tag, the same as the tags filter. Several `[a] [b]` tokens, or several tags, require all of them; for either-or, run one search per tag.
-- Use `closed:yes` or `closed:no` in the query to narrow by closure status. A blank query browses with any supplied tags, score or accepted-answer filter.
-- A verbatim error message under the default relevance sort returns the questions whose wording is closest, mostly zero-score and tied to someone's specific code. For an error, drop the app-specific parts (variable names, paths, line numbers), add the language or framework tag, sort by votes or set a minimum score, then judge hits by score, answer count, and whether they are answered.
-- Every response reports `appliedSort`, the order Stack Exchange used. A minimum score forces vote order whatever `sort` asked for, and `sortOverrideReason` appears whenever that replaced the requested sort. When results look out of order, read both before re-issuing the same call.
+For a known topic, try `stackexchange_get_tag_faq` first. Stack Exchange chooses the order, so compare scores before opening threads.
 
 ## Workflows
 
-**Error message → quotable answer.** Search as above → open the highest-scored relevant hit with stackexchange_get_thread on the same site → compare the accepted and the highest-voted answers and their dates, adding comments when the answer predates the user's version → quote with attribution.
+### Search syntax
 
-**Accepted practice on a niche site.** Pass a known host as `site`, or find the community with an audience term such as `statistics` in `stackexchange_list_sites`. Add the standalone token `meta` to include community discussion sites. Fetch the topic’s tag FAQ and compare scores before opening a thread.
+Stack Exchange [advanced search](https://api.stackexchange.com/docs/advanced-search) returns questions. Its free-text matching is undocumented. Try these [search operators](https://stackoverflow.com/help/searching) and verify the returned rows. The API may ignore terms, including malformed operators and unquoted `is:` or `isanswered:`.
 
-**Who changed the code?** Send the answer’s `/a/` link to stackexchange_get_post_revisions with `includeBodies` enabled. Group edits by `postId` and compare consecutive rows that have `bodyMarkdown`. A vote or title change can come between them. Keep the same posts and page size when following `hasMore`. A post absent from one page may appear later.
+| Goal | Example query |
+|:--|:--|
+| Match a phrase | `"exact phrase"` |
+| Include or exclude a tag | `[tag]` or `-[tag]` |
+| Find questions with zero answers | `answers:0` |
+| Exclude accepted answers or closed questions | `hasaccepted:no` or `closed:no` |
+| Set a minimum score or view count | `score:20` or `views:1000` |
+| Find questions by a site user | `user:ID` with the site’s numeric user ID |
+| Restrict creation dates | `created:2024-01-01..2024-02-01` or `created:3m..` |
 
-**Who answers questions on this tag?** Use stackexchange_get_top_answerers for the last 30 days (`month`) or all time. The ranking covers up to 20 users by answer score. Compare `answerCount` separately and use `userId` to inspect a profile.
+Pass `query: ""` to browse. For `invalid_query`, replace symbols alone with descriptive words or use a tag filter. Explicit `tags` entries must all match. For either-or, run a search per tag. On an empty first page check notices for unknown tags or synonym replacements.
 
-**Is this answerer credible?** `authorUserId` from the thread → stackexchange_get_user on the same site. Reputation counts on that site only; check whether the thread's tags appear in `topTags` with real answer score, and read `lastAccessDate` before expecting the author to respond to anything.
+For questions the site considers unanswered, try `{"query":"","tags":["rust-tokio"],"unansweredOnly":true}`. These can already have answers. Remove search text and `acceptedOnly: true` to resolve `conflicting_filters`. Relevance becomes activity order here.
 
-**Read beyond the first page.** Pass `nextAnswersPage` as `answersPage` and keep `maxAnswers` fixed. For comments, either `nextQuestionCommentsPage` or `nextAnswerCommentsPage` gives the next `commentsPage` to request. Keep the original link, `answersPage`, and `maxAnswers` fixed while reading those comments. An answer with no comment on this page may have comments on another. Paging past 25 requires `STACKEXCHANGE_API_KEY`.
+A `minScore` of zero or any other value forces vote order. In ordinary search try `score:N` to keep the requested sort. Read `appliedSort` and `sortOverrideReason` before changing the search. Search and FAQ `totalMatches` is optional. Follow paging notices even when the count is absent.
 
-**Survey a tag before asking.** Fetch the tag FAQ, open threads whose titles match the problem, and search with the tag and key terms for solved variants.
+### Read answers and edits
+
+For several accepted answers, pass `acceptedAnswerId` values together to `stackexchange_get_answers`. It reads the first 100 distinct answers in input order. Send `deferredIds` separately with the same site. Retry unconfirmed IDs from incomplete pages. For `notFoundIds`, verify the site and try `stackexchange_get_thread` if the IDs might be questions.
+
+A thread checks a bare ID as a question, then as an answer on a miss. Prefer `/a/` for a known answer. Follow `nextAnswersPage` as `answersPage` with `maxAnswers` fixed. Deduplicate by `answerId` because linked and accepted answers can appear outside their vote-ranked page.
+
+With `includeComments`, pass either `nextQuestionCommentsPage` or `nextAnswerCommentsPage` as `commentsPage`. Keep the original link, answer page and size fixed. A partial page cannot establish that an answer has no comments.
+
+For code changes, pass the answer link to `stackexchange_get_post_revisions` with `includeBodies`. Compare successive `bodyMarkdown` values for the same `postId`, skipping events without bodies. Check `previousTitle`, `previousTags` and `isRollback` when supplied. Follow `hasMore` with the same posts and page size before concluding a post has no revisions.
+
+### Find answers by author
+
+Use `stackexchange_get_top_answerers` for a tag’s top 20 users by answer score over the last 30 days (`month`) or all time. Compare answer counts separately. Pass a `userId` and the same site and tag to `stackexchange_get_user`.
+
+Stack Exchange can return unrelated answers for an unknown tag. Only verified matches appear in `topAnswers`. An empty list means no matches among the checked rows. If tags are missing, membership is unknown and the list can be absent. Increase `answersLimit` when `hasMore` is true. Open an answer link with `stackexchange_get_thread` for context.
+
+### Budget requests and recover
+
+The daily IP quota is about 300 without a key. A registered `STACKEXCHANGE_API_KEY` raises it to about 10,000 and permits API pages beyond 25. Check `quotaRemaining` and `quotaMax`. Costs assume a recognized site and no transient retries. A rejected display name adds a catalog walk unless cached, then a retry on a unique match.
+
+| Call | Upstream requests |
+|:--|:--|
+| Search, FAQ or top answerers | 1 per page. An empty first page with explicit tags can add tag lookups and one retry for confirmed synonyms. |
+| Revisions, answer batch or name search | 1 per page or batch |
+| Thread | 2 for a question and answers page. Add 1 for a short answer link or 2 for a bare answer ID. Off-page accepted and linked answers can each add a lookup. Comments add a question request and one per answer batch. |
+| Profile | 2 for profile and top tags. Add 1 for tagged answers. A tag check and a retry with the canonical name can add 2 more. |
+| Site discovery | 1 per upstream catalog page of up to 1,000 sites. The shared one-hour cache costs zero on a hit and reports the server’s last observed quota across methods. |
+
+Search, FAQ, revisions and thread answers default to 10 rows per page and cap at 100. Top answerers cap at 20 and profile answers at 30. Site discovery defaults to 25 and caps at 1,000. Larger sizes are reduced with a notice.
+
+Read `data.reason` and `data.recovery.hint` on tool errors. For `throttled` or `pacer_shed`, wait `retryAfter` seconds. A method backoff applies to that method across sites. HTTP 429 and `throttle_violation` apply to every method. An IP throttle lasting hours can indicate exhausted daily quota. On `quota_exceeded`, wait for the midnight UTC reset.

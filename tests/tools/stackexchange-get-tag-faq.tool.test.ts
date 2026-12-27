@@ -5,7 +5,7 @@
  * @module tests/tools/stackexchange-get-tag-faq.tool.test
  */
 
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { stackexchangeGetTagFaq } from '@/mcp-server/tools/definitions/stackexchange-get-tag-faq.tool.js';
 import type { NormalizedQuestion } from '@/services/stackexchange/stackexchange-service.js';
@@ -70,6 +70,32 @@ beforeEach(() => {
 // Handler tests
 // ---------------------------------------------------------------------------
 describe('stackexchangeGetTagFaq handler', () => {
+  it.each([
+    [1, 0],
+    [5, 13],
+  ])('preserves the reported total on empty page %i', async (page, totalMatches) => {
+    mockService({
+      getTagFaq: async () => ({
+        siteUsed: 'stackoverflow',
+        questions: [],
+        quotaRemaining: 92,
+        quotaMax: 300,
+        hasMore: false,
+        totalMatches,
+        ...(page === 1 && { tagNotice: 'Unknown tag foo.' }),
+      }),
+    });
+    const result = await runToolContract(stackexchangeGetTagFaq, { tag: 'foo', page });
+    const text = result.content.map((block) => (block.type === 'text' ? block.text : '')).join('');
+    const notice = page === 1 ? 'Unknown tag foo' : 'past the end';
+    expect(result.structuredContent).toMatchObject({
+      totalMatches,
+      notice: expect.stringContaining(notice),
+    });
+    expect(text).toContain(notice);
+    expect(text).toContain(`Total matches:** ${totalMatches}`);
+  });
+
   it('returns questions for a valid tag', async () => {
     mockService(makeFaqResult());
     const ctx = createMockContext({ errors: stackexchangeGetTagFaq.errors });
@@ -78,7 +104,7 @@ describe('stackexchangeGetTagFaq handler', () => {
     expect(result.questions).toHaveLength(1);
     expect(result.tag).toBe('java');
     expect(result.site).toBe('stackoverflow');
-    expect(result.attribution).toContain('CC BY-SA');
+    expect(result.attribution).toContain('credit the contributors');
   });
 
   it('defaults site to stackoverflow and pageSize to 10', async () => {
@@ -145,7 +171,7 @@ describe('stackexchangeGetTagFaq handler', () => {
 // format() tests
 // ---------------------------------------------------------------------------
 const ATTRIBUTION =
-  'Stack Exchange Network — content licensed under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)';
+  'Stack Exchange Network — credit the contributors and follow the license shown on each post.';
 
 describe('stackexchangeGetTagFaq format', () => {
   it('renders tag and site header', () => {
@@ -178,7 +204,7 @@ describe('stackexchangeGetTagFaq format', () => {
     expect(text).toContain('https://stackoverflow.com/questions/11227809');
   });
 
-  it('renders CC BY-SA attribution footer', () => {
+  it('renders per-post attribution footer', () => {
     const output = {
       questions: [makeFaqQuestion()],
       tag: 'java',
@@ -188,7 +214,7 @@ describe('stackexchangeGetTagFaq format', () => {
     };
     const blocks = stackexchangeGetTagFaq.format!(output);
     const text = (blocks[0] as { text: string }).text;
-    expect(text).toContain('CC BY-SA');
+    expect(text).toContain('credit the contributors');
     expect(text).toContain('Stack Exchange Network');
   });
 
@@ -215,7 +241,7 @@ describe('stackexchangeGetTagFaq format', () => {
     };
     const blocks = stackexchangeGetTagFaq.format!(output);
     const text = (blocks[0] as { text: string }).text;
-    expect(text).toContain('CC BY-SA');
+    expect(text).toContain('credit the contributors');
   });
 
   it('does not include "undefined" in output for sparse questions', () => {
@@ -256,6 +282,25 @@ describe('stackexchangeGetTagFaq truncation enrichment', () => {
     await stackexchangeGetTagFaq.handler(input, ctx);
     expect(truncatedSpy).not.toHaveBeenCalled();
   });
+
+  it.each([0, 1])(
+    'guides continuation on a short page of %i rows without claiming truncation',
+    async (count) => {
+      mockService(makeFaqResult(count ? [makeFaqQuestion()] : [], true));
+      const result = await runToolContract(stackexchangeGetTagFaq, {
+        tag: 'java',
+        page: 2,
+        pageSize: 5,
+      });
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining('page 3') });
+      expect(result.structuredContent).not.toHaveProperty('truncated');
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('');
+      expect(text).toContain('page 3');
+      expect(text).not.toContain('past the end');
+    },
+  );
 
   it('omits truncated when fewer results than the page cap are returned', async () => {
     mockService(makeFaqResult([makeFaqQuestion()], true));
@@ -315,6 +360,25 @@ describe('stackexchangeGetTagFaq dates', () => {
 // #18 — paging
 // ---------------------------------------------------------------------------
 describe('stackexchangeGetTagFaq paging', () => {
+  it('keeps the applied size notice on the last page', async () => {
+    const svc = makeFaqResult();
+    mockService(svc);
+    const result = await runToolContract(stackexchangeGetTagFaq, {
+      tag: 'python',
+      page: 2,
+      site: 'https://stackoverflow.com/',
+      pageSize: 123,
+    });
+    expect(svc.getTagFaq).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 2, pageSize: 100, site: 'stackoverflow.com' }),
+      expect.anything(),
+    );
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringMatching(/pageSize.*123.*100/),
+    });
+    expect(JSON.stringify(result.content)).toMatch(/pageSize.*123.*100/);
+  });
+
   const fullPage = (size = 5) =>
     Array.from({ length: size }, (_, i) => makeFaqQuestion({ questionId: 1000 + i }));
 
@@ -390,7 +454,7 @@ describe('stackexchangeGetTagFaq paging', () => {
     const guidance = truncatedSpy.mock.calls[0]![0].guidance;
     expect(guidance).toBeDefined();
     // Pre-fix the framework default fired: "Raise the cap or narrow with filters"
-    // — advice that dead-ends at pageSize 30.
+    // — advice that dead-ends at pageSize 100.
     expect(guidance).not.toContain('Raise the cap');
     expect(guidance).toContain('page 3');
   });

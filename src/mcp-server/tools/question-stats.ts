@@ -3,11 +3,13 @@
  * @module mcp-server/tools/question-stats
  */
 import { z } from '@cyanheads/mcp-ts-core';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { appendClosureStats, closureFields } from './question-closure.js';
 
 /** An upvoted answer can satisfy isAnswered without an accepted answer. */
 export const questionRow = z.object({
   ...closureFields,
+  contentLicense: z.string().optional().describe('License reported for this question.'),
   viewCount: z
     .number()
     .int()
@@ -17,7 +19,7 @@ export const questionRow = z.object({
     .number()
     .int()
     .optional()
-    .describe('ID of the accepted answer when reported.'),
+    .describe('ID of the accepted answer when reported. Pass it to stackexchange_get_answers.'),
   questionId: z
     .number()
     .int()
@@ -61,5 +63,7 @@ export function questionStats(q: z.infer<typeof questionRow>): string {
   if (q.creationDate) stats.push(`**Asked:** ${q.creationDate}`);
   if (q.lastActivityDate) stats.push(`**Active:** ${q.lastActivityDate}`);
   appendClosureStats(stats, q);
+  if (q.contentLicense !== undefined)
+    stats.push(`**License:** ${escapeMarkdownInline(q.contentLicense)}`);
   return stats.join(' | ');
 }

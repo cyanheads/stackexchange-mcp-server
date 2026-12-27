@@ -8,6 +8,9 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownImage, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getStackExchangeService } from '@/services/stackexchange/stackexchange-service.js';
 import { normalizeTopAnswerer, type SeTopAnswerer } from '@/services/stackexchange/top-answerer.js';
+import { POST_ATTRIBUTION } from '../attribution.js';
+import { clampPageSize } from '../page-size.js';
+import { normalizeSite } from '../site-input.js';
 
 const period = z.enum(['all_time', 'month']);
 
@@ -15,19 +18,19 @@ const period = z.enum(['all_time', 'month']);
 export const stackexchangeGetTopAnswerers = tool('stackexchange_get_top_answerers', {
   title: 'Get Stack Exchange Top Answerers',
   description:
-    'Find the top 20 answerers for one tag by answer score, with answer counts and available profiles. Choose all_time or month (last 30 days). Pass a userId and the same site to stackexchange_get_user for a full profile.',
+    'Find the top 20 answerers for one tag by answer score, with answer counts and available profiles. Choose all_time or month (last 30 days). Pass userId and the same site to stackexchange_get_user for a profile. Include the same tag to see their top answers.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     tag: z
       .string()
       .describe(
-        'Exact tag name, such as python-polars, c++ or c#. Surrounding whitespace is trimmed.',
+        'Exact tag name, such as python-polars, c++ or c#. Whitespace is trimmed. An empty first page costs extra tag checks and a retry for synonyms.',
       ),
     site: z
       .string()
       .default('stackoverflow')
       .describe(
-        'Site apiSiteParameter, domain or unique main-site display name. Blank defaults to stackoverflow.',
+        'Site apiSiteParameter, domain, HTTP(S) site URL or unique main-site display name. Blank defaults to stackoverflow.',
       ),
     period: period.default('all_time').describe('Ranking period. Use month for the last 30 days.'),
     page: z
@@ -40,16 +43,17 @@ export const stackexchangeGetTopAnswerers = tool('stackexchange_get_top_answerer
       .number()
       .int()
       .min(1)
-      .max(20)
       .default(10)
-      .describe('Answerers per page (1–20, default 10).'),
+      .describe(
+        'Answerers per page (default 10). Values above 20 are reduced to 20 with a notice.',
+      ),
   }),
   output: z.object({
     tag: z.string().describe('Tag used for the ranking.'),
     site: z.string().describe('Site used for the ranking.'),
     period: period.describe('Ranking period. Month covers the last 30 days.'),
     page: z.number().int().describe('One-based page requested.'),
-    pageSize: z.number().int().describe('Requested number of rows per page.'),
+    pageSize: z.number().int().describe('Applied number of rows per page.'),
     hasMore: z.boolean().describe('Whether Stack Exchange has another page for this ranking.'),
     answerers: z
       .array(
@@ -89,7 +93,9 @@ export const stackexchangeGetTopAnswerers = tool('stackexchange_get_top_answerer
           .describe('A ranked answerer with available site and network profile fields.'),
       )
       .describe('Answerers in Stack Exchange score order.'),
-    attribution: z.string().describe('Stack Exchange content license.'),
+    attribution: z
+      .string()
+      .describe('Contributor credit and guidance on licensing individual posts.'),
   }),
   enrichment: {
     quotaRemaining: z.number().describe('Remaining daily API quota.'),
@@ -115,7 +121,7 @@ export const stackexchangeGetTopAnswerers = tool('stackexchange_get_top_answerer
       code: JsonRpcErrorCode.ValidationError,
       when: 'The provided site value is not a valid Stack Exchange network site identifier.',
       recovery:
-        'Call stackexchange_list_sites and retry with an apiSiteParameter or domain. A display name must match exactly one main site, ignoring case and whitespace differences.',
+        'Call stackexchange_list_sites and retry with an apiSiteParameter, domain or HTTP(S) site URL. A display name must match exactly one main site, ignoring case and whitespace differences.',
     },
     {
       reason: 'invalid_parameter',
@@ -123,7 +129,7 @@ export const stackexchangeGetTopAnswerers = tool('stackexchange_get_top_answerer
       code: JsonRpcErrorCode.ValidationError,
       when: 'Stack Exchange rejected a request parameter and named the field rather than reporting a bad site.',
       recovery:
-        'Correct the parameter named in the error message — tag must be an exact tag name and pageSize must be 1–20.',
+        'Correct the parameter named in the error message — tag must be an exact tag name and pageSize must be a positive integer.',
     },
     {
       reason: 'quota_exceeded',
@@ -179,20 +185,32 @@ export const stackexchangeGetTopAnswerers = tool('stackexchange_get_top_answerer
     const tag = input.tag.trim();
     if (!tag || tag === '.' || tag === '..')
       throw ctx.fail('invalid_tag', 'A valid tag name is required.');
-    const { page, pageSize, period } = input;
-    const { items, siteUsed, siteNotice, hasMore, quotaRemaining, quotaMax } =
-      await getStackExchangeService().getPage<SeTopAnswerer>(
-        {
-          path: `/tags/${encodeURIComponent(tag)}/top-answerers/${period}`,
-          site: input.site.trim() || 'stackoverflow',
-          page,
-          pageSize,
-        },
-        ctx,
-      );
+    const { page, period } = input;
+    const { size: pageSize, notice: sizeNotice } = clampPageSize(input.pageSize, 20);
+    const {
+      items,
+      siteUsed,
+      siteNotice,
+      tagNotice,
+      appliedTags,
+      hasMore,
+      quotaRemaining,
+      quotaMax,
+    } = await getStackExchangeService().getPage<SeTopAnswerer>(
+      {
+        tagPath: (name) => `/tags/${encodeURIComponent(name)}/top-answerers/${period}`,
+        tags: [tag],
+        site: normalizeSite(input.site) ?? 'stackoverflow',
+        page,
+        pageSize,
+      },
+      ctx,
+    );
 
     const notices = siteNotice ? [siteNotice] : [];
-    if (!items.length) {
+    if (sizeNotice) notices.push(sizeNotice);
+    if (tagNotice) notices.push(tagNotice);
+    if (!items.length && !hasMore) {
       notices.push(
         page > 1
           ? `Page ${page} is past the end of this ranking. Request a lower page.`
@@ -205,15 +223,14 @@ export const stackexchangeGetTopAnswerers = tool('stackexchange_get_top_answerer
     }
     ctx.enrich({ quotaRemaining, quotaMax, ...(notices.length && { notice: notices.join(' ') }) });
     return {
-      tag,
+      tag: appliedTags?.[0] ?? tag,
       site: siteUsed,
       period,
       page,
       pageSize,
       hasMore,
       answerers: items.map(normalizeTopAnswerer),
-      attribution:
-        'Stack Exchange Network — content licensed under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)',
+      attribution: POST_ATTRIBUTION,
     };
   },
   format: (result) => {

@@ -5,10 +5,11 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { siteOrigin } from '@/services/stackexchange/html-normalizer.js';
 import { parsePostRevision } from '@/services/stackexchange/post-revision.js';
 import { getStackExchangeService } from '@/services/stackexchange/stackexchange-service.js';
-import { bareHost, siteParameterOf } from '../post-reference.js';
-import { revisionTarget } from '../revision-target.js';
+import { clampPageSize } from '../page-size.js';
+import { postBatch } from '../revision-target.js';
 
 const link = z.string().describe('Numeric post ID or Stack Exchange URL.');
 const id = z.int().positive().describe('Numeric question or answer ID.');
@@ -34,7 +35,7 @@ export const stackexchangeGetPostRevisions = tool('stackexchange_get_post_revisi
       .string()
       .optional()
       .describe(
-        'Site for bare IDs, as an apiSiteParameter, domain or unique main site name. Defaults to the URL host or stackoverflow. When mixing IDs and URLs, omit site or use the same domain or canonical parameter.',
+        'Site for bare IDs, as an apiSiteParameter, domain, HTTP(S) site URL or unique main site name. Defaults to the URL host or stackoverflow. When mixing IDs and URLs, omit site or use the same domain or canonical parameter.',
       ),
     includeBodies: z
       .boolean()
@@ -50,14 +51,15 @@ export const stackexchangeGetPostRevisions = tool('stackexchange_get_post_revisi
     pageSize: z
       .int()
       .min(1)
-      .max(30)
       .default(10)
-      .describe('Revisions per page across all posts (1–30, default 10).'),
+      .describe(
+        'Revisions per page across all posts (default 10). Values above 100 are reduced to 100 with a notice.',
+      ),
   }),
   output: z.object({
     site: z.string().describe('Effective Stack Exchange site.'),
     page: z.int().describe('Page returned, starting at 1.'),
-    pageSize: z.int().describe('Requested revisions per page.'),
+    pageSize: z.int().describe('Applied revisions per page.'),
     hasMore: z.boolean().describe('Whether another page is available.'),
     revisions: z
       .array(
@@ -82,6 +84,22 @@ export const stackexchangeGetPostRevisions = tool('stackexchange_get_post_revisi
               .optional()
               .describe('Edit summary or event description in Markdown.'),
             title: z.string().optional().describe('Question title supplied with this revision.'),
+            previousTitle: z
+              .string()
+              .optional()
+              .describe('Question title before the edit, when reported.'),
+            tags: z
+              .array(z.string().describe('Tag name.'))
+              .optional()
+              .describe('Question tags supplied with this revision, in API order.'),
+            previousTags: z
+              .array(z.string().describe('Tag name.'))
+              .optional()
+              .describe('Question tags before the edit, when reported.'),
+            isRollback: z
+              .literal(true)
+              .optional()
+              .describe('Present only when Stack Exchange identifies a rollback.'),
             bodyMarkdown: z
               .string()
               .optional()
@@ -131,7 +149,7 @@ export const stackexchangeGetPostRevisions = tool('stackexchange_get_post_revisi
       code: JsonRpcErrorCode.ValidationError,
       when: 'The provided site value is not a valid Stack Exchange network site identifier.',
       recovery:
-        'Call stackexchange_list_sites and retry with an apiSiteParameter or domain. A display name must match exactly one main site, ignoring case and whitespace differences.',
+        'Call stackexchange_list_sites and retry with an apiSiteParameter, domain or HTTP(S) site URL. A display name must match exactly one main site, ignoring case and whitespace differences.',
     },
     {
       reason: 'invalid_parameter',
@@ -188,33 +206,17 @@ export const stackexchangeGetPostRevisions = tool('stackexchange_get_post_revisi
     },
   ],
   async handler(input, ctx) {
-    const { page, pageSize, includeBodies } = input;
+    const { page, includeBodies } = input;
+    const { size: pageSize, notice: sizeNotice } = clampPageSize(input.pageSize, 100);
     const refs = Array.isArray(input.postIdOrUrl) ? input.postIdOrUrl : [input.postIdOrUrl];
-    const ids = new Set<number>();
-    let host: string | undefined;
-    let hasBareId = false;
-    for (const [index, ref] of refs.entries()) {
-      const target = revisionTarget(ref);
-      if (!target)
-        throw ctx.fail('invalid_post', `Invalid post reference at position ${index + 1}.`);
-      if (host && target.host && target.host !== host) {
-        throw ctx.fail('mixed_sites', `Post reference ${index + 1} names a different domain.`);
-      }
-      host ??= target.host;
-      if (!target.host) hasBareId = true;
-      ids.add(target.id);
-    }
-    const explicit = input.site?.trim();
-    const notices: string[] = [];
-    const conflict =
-      host && explicit && ![host, siteParameterOf(host)].includes(bareHost(explicit));
-    if (conflict && hasBareId)
-      throw ctx.fail('mixed_sites', 'The site for bare IDs differs from the URL host.');
+    const targets = postBatch(refs, 'post', input.site);
+    if (targets.error === 'invalid') throw ctx.fail('invalid_post', targets.message);
+    if (targets.error === 'mixed_sites') throw ctx.fail('mixed_sites', targets.message);
+    const { ids } = targets;
     const response = await getStackExchangeService().getPage<unknown>(
       {
         path: `/posts/${[...ids].join(';')}/revisions`,
-        site: host ?? (explicit || 'stackoverflow'),
-        ...(host && { siteFromUrl: true, ...(explicit && { fallbackSite: explicit }) }),
+        ...targets.selection,
         page,
         pageSize,
         ...(includeBodies && { filter: 'withbody' }),
@@ -222,13 +224,10 @@ export const stackexchangeGetPostRevisions = tool('stackexchange_get_post_revisi
       ctx,
     );
     const { siteUsed: site, siteNotice, hasMore, quotaRemaining, quotaMax } = response;
-    const revisions = response.items.map((row) => parsePostRevision(row, includeBodies));
-    if (host && site !== host)
-      notices.push(
-        `Stack Exchange did not recognize URL host ${host}. Used the supplied site instead.`,
-      );
-    else if (conflict) notices.push(`Used URL host ${host} instead of site "${explicit}".`);
-    if (siteNotice) notices.push(siteNotice);
+    const siteUrl = siteOrigin(site);
+    const revisions = response.items.map((row) => parsePostRevision(row, includeBodies, siteUrl));
+    const notices = targets.notices(site, siteNotice);
+    if (sizeNotice) notices.unshift(sizeNotice);
     const absent = ids.difference(new Set(revisions.map((row) => row.postId)));
     if (!revisions.length && page > 1) {
       notices.push(`No revisions on page ${page}. Try a lower page.`);
@@ -268,7 +267,16 @@ export const stackexchangeGetPostRevisions = tool('stackexchange_get_post_revisi
       if (row.editorUserId !== undefined) lines.push(`Editor ID: ${row.editorUserId}`);
       if (row.contentLicense !== undefined)
         lines.push(`License: ${escapeMarkdownInline(row.contentLicense)}`);
+      if (row.isRollback) lines.push(`Rollback: ${row.isRollback}`);
+      if (row.previousTitle !== undefined)
+        lines.push(`Previous title: ${escapeMarkdownInline(row.previousTitle)}`);
       if (row.title !== undefined) lines.push(`Title: ${escapeMarkdownInline(row.title)}`);
+      if (row.previousTags !== undefined)
+        lines.push(
+          `Previous tags: ${row.previousTags.map(escapeMarkdownInline).join(', ') || '[]'}`,
+        );
+      if (row.tags !== undefined)
+        lines.push(`Tags: ${row.tags.map(escapeMarkdownInline).join(', ') || '[]'}`);
       if (row.comment !== undefined) lines.push(row.comment);
       if (row.bodyMarkdown !== undefined) lines.push(row.bodyMarkdown);
     }

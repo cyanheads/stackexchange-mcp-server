@@ -38,6 +38,21 @@ afterEach(() => {
 });
 
 describe('stackexchange_get_top_answerers', () => {
+  it('retries the same ranking period under the canonical name', async () => {
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(ok([]))
+      .mockResolvedValueOnce(ok([{ name: 'javascript' }]))
+      .mockResolvedValueOnce(ok([{ score: 9 }], true));
+    const result = await runToolContract(tool, { tag: 'js', period: 'month', pageSize: 1 });
+    expect(result.structuredContent).toMatchObject({
+      tag: 'javascript',
+      notice: expect.stringMatching(/js.*javascript.*page 2/),
+    });
+    expect(text(result)).toMatch(/js.*javascript.*page 2/);
+    expect(String(fetch.mock.calls[2]?.[0])).toContain('/tags/javascript/top-answerers/month');
+  });
+
   it('preserves upstream order and every available profile field on both surfaces', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       ok(
@@ -111,7 +126,7 @@ describe('stackexchange_get_top_answerers', () => {
       'page 2',
       '241',
       '300',
-      'CC BY-SA',
+      'credit the contributors',
     ])
       expect(body).toContain(value);
   });
@@ -189,12 +204,48 @@ describe('stackexchange_get_top_answerers', () => {
     expect(tool.input.safeParse({ tag: 'python', period: 'year' }).success).toBe(false);
   });
 
-  it.each([{ page: 0 }, { pageSize: 0 }, { pageSize: 21 }])('rejects invalid %j', async (input) => {
+  it('applies the ranking limit even past the last page', async () => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => ok([]));
-    const result = await runToolContract(tool, { tag: 'python', ...input });
-    expect(result.isError).toBe(true);
+    const result = await runToolContract(tool, {
+      tag: 'python',
+      page: 2,
+      pageSize: 21,
+      site: 'https://superuser.com/',
+    });
+    const params = new URL(String(fetch.mock.calls[0]?.[0])).searchParams;
+    expect(params.get('pagesize')).toBe('20');
+    expect(params.get('site')).toBe('superuser.com');
+    const notice = /pageSize.*21.*20.*past the end/;
+    expect(result.structuredContent).toMatchObject({
+      pageSize: 20,
+      notice: expect.stringMatching(notice),
+    });
+    expect(text(result)).toMatch(notice);
+  });
+
+  it.each([
+    'https://',
+    'https://user:private@bad host/',
+    'http:///private',
+    'https:/private',
+    'ftp://user:private@host',
+  ])('rejects malformed site %s locally', async (site) => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => ok([]));
+    const result = await runToolContract(tool, { tag: 'python', site });
+    checkError(result, 'invalid_site');
+    expect(JSON.stringify(result)).not.toContain('private');
     expect(fetch).not.toHaveBeenCalled();
   });
+
+  it.each([{ page: 0 }, { pageSize: 0 }, { pageSize: -1 }, { pageSize: 1.5 }])(
+    'rejects invalid %j',
+    async (input) => {
+      const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => ok([]));
+      const result = await runToolContract(tool, { tag: 'python', ...input });
+      expect(result.isError).toBe(true);
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     [

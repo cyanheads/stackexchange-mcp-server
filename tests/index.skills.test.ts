@@ -134,5 +134,19 @@ describe('published skills', () => {
 
     const contents = read?.result?.contents as Array<{ uri: string; text?: string }> | undefined;
     expect(contents?.[0]?.text).toBe(readFileSync(SKILL_PATH, 'utf8'));
+    for (const example of [
+      '"exact phrase"',
+      '-[tag]',
+      'answers:0',
+      'hasaccepted:no',
+      'closed:no',
+      'score:20',
+      'views:1000',
+      'user:ID',
+      'created:2024-01-01..2024-02-01',
+      'created:3m..',
+    ]) {
+      expect(contents?.[0]?.text).toContain(example);
+    }
   }, 45_000);
 });

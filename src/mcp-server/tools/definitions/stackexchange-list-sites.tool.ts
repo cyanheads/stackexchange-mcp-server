@@ -7,20 +7,36 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getStackExchangeService } from '@/services/stackexchange/stackexchange-service.js';
+import { clampPageSize } from '../page-size.js';
+
+function normalize(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ');
+}
 
 export const stackexchangeListSites = tool('stackexchange_list_sites', {
   title: 'List Stack Exchange Sites',
   description:
-    'Discover Stack Exchange communities by name, apiSiteParameter, or audience. Returns site type and URL. ' +
-    'The apiSiteParameter value is what other tools accept as the `site` input (e.g. "stackoverflow", "superuser", "serverfault"). ' +
-    'Results are fetched live. Include the standalone "meta" filter token to include meta sites. ' +
-    'Use this tool to discover valid site parameters before calling other stackexchange_* tools.',
+    'Discover Stack Exchange communities by name, apiSiteParameter or audience. Pass apiSiteParameter or siteUrl as site to other tools. Add the standalone word "meta" to include meta sites. Complete catalogs are cached for one hour and shared with display-name resolution.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
     openWorldHint: true,
   },
   input: z.object({
+    limit: z
+      .int()
+      .positive()
+      .default(25)
+      .describe('Sites to return after filtering. Values above 1000 are reduced to 1000.'),
+    offset: z
+      .int()
+      .nonnegative()
+      .default(0)
+      .describe('Number of matching sites to skip. Continue with nextOffset.'),
     filter: z
       .string()
       .optional()
@@ -52,13 +68,26 @@ export const stackexchangeListSites = tool('stackexchange_list_sites', {
           .describe('A Stack Exchange network site entry.'),
       )
       .describe('Stack Exchange sites matching the filter and meta-site selection.'),
-    totalCount: z.number().describe('Total number of sites returned after filtering.'),
+    totalCount: z.number().describe('Number of sites on this page.'),
+    totalMatches: z
+      .int()
+      .describe(
+        'Matching sites before paging. Covers fetched sites only if the catalog is partial.',
+      ),
+    nextOffset: z
+      .int()
+      .optional()
+      .describe('Offset of the next page when more matches are available.'),
   }),
   enrichment: {
-    quotaRemaining: z.number().describe('Remaining API quota calls for the current day.'),
+    quotaRemaining: z
+      .number()
+      .describe(
+        'Last remaining quota reported to this server, including calls to other methods. Cached pages spend no quota.',
+      ),
     quotaMax: z
       .number()
-      .describe('Maximum API quota calls per day (300 keyless, ~10,000 with API key).'),
+      .describe('Last reported daily allowance (300 keyless, ~10,000 with API key).'),
     notice: z
       .string()
       .optional()
@@ -71,6 +100,12 @@ export const stackexchangeListSites = tool('stackexchange_list_sites', {
   },
 
   errors: [
+    {
+      reason: 'invalid_filter',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A nonblank filter has no searchable letters or numbers.',
+      recovery: 'Use a site name, apiSiteParameter or audience word, or omit the filter to browse.',
+    },
     {
       reason: 'quota_exceeded',
       thrownBy: 'service',
@@ -122,20 +157,15 @@ export const stackexchangeListSites = tool('stackexchange_list_sites', {
   ],
 
   async handler(input, ctx) {
-    const svc = getStackExchangeService();
-    const { sites, quotaRemaining, quotaMax, truncated } = await svc.getSites(ctx);
-
-    ctx.enrich({ quotaRemaining, quotaMax });
-
-    const normalize = (s: string) =>
-      s
-        .toLowerCase()
-        .normalize('NFKD')
-        .replace(/[̀-ͯ]/g, '')
-        .replace(/[^a-z0-9\s]/g, ' ');
     const tokens = normalize(input.filter ?? '')
       .split(/\s+/)
       .filter(Boolean);
+    if (input.filter?.trim() && !tokens.length) {
+      throw ctx.fail('invalid_filter', 'A site filter needs at least one letter or number.');
+    }
+    const { sites, quotaRemaining, quotaMax, truncated } =
+      await getStackExchangeService().getSites(ctx);
+    ctx.enrich({ quotaRemaining, quotaMax });
     const includeMeta = tokens.includes('meta');
     const terms = tokens.filter((token) => token !== 'meta');
     const matching = terms.length
@@ -151,10 +181,21 @@ export const stackexchangeListSites = tool('stackexchange_list_sites', {
       : matching.filter((site) => site.siteType !== 'meta_site');
     const omittedMeta = matching.length - filtered.length;
 
-    const notices: string[] = [];
-    if (terms.length > 0 && matching.length === 0) {
+    const { size, notice } = clampPageSize(input.limit, 1000, 'limit');
+    const page = filtered.slice(input.offset, input.offset + size);
+    const end = input.offset + page.length;
+    const notices = notice ? [notice] : [];
+    if (end < filtered.length) {
       notices.push(
-        `No site matched "${input.filter}". Omit the filter to browse communities or use "meta" alone for the complete catalog.`,
+        `Showing ${input.offset + 1}–${end} of ${filtered.length} matches. Continue with offset ${end} and the same filter.`,
+      );
+    } else if (filtered.length && page.length === 0) {
+      notices.push(
+        `Offset ${input.offset} is past the last of ${filtered.length} matches. Use a smaller offset.`,
+      );
+    } else if (terms.length > 0 && matching.length === 0) {
+      notices.push(
+        `No fetched site matched "${input.filter}". Omit the filter to browse communities or use "meta" alone to include all site types.`,
       );
     }
     if (omittedMeta > 0) {
@@ -177,16 +218,21 @@ export const stackexchangeListSites = tool('stackexchange_list_sites', {
       filtered: terms.length > 0,
       truncated,
     });
-    return { sites: filtered, totalCount: filtered.length };
+    return {
+      sites: page,
+      totalCount: page.length,
+      totalMatches: filtered.length,
+      ...(end < filtered.length && { nextOffset: end }),
+    };
   },
 
   format: (result) => {
-    if (result.sites.length === 0) {
-      return [{ type: 'text', text: 'No sites matched the filter.' }];
-    }
     const lines: string[] = [
-      `**${result.totalCount} site${result.totalCount === 1 ? '' : 's'}**\n`,
+      `**${result.totalCount} site${result.totalCount === 1 ? '' : 's'}** · Matches: ${result.totalMatches}`,
     ];
+    if (result.nextOffset !== undefined) lines.push(`Next offset: ${result.nextOffset}`);
+    if (!result.totalMatches) lines.push('No sites matched the filter in the returned catalog.');
+    lines.push('');
     for (const s of result.sites) {
       lines.push(`## ${escapeMarkdownInline(s.name)}`);
       lines.push(`**api_site_parameter:** ${escapeMarkdownInline(s.apiSiteParameter)}`);

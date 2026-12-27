@@ -71,6 +71,19 @@ beforeEach(() => {
 // Handler tests
 // ---------------------------------------------------------------------------
 describe('stackexchangeGetUser handler', () => {
+  it.each([
+    [' arqade.com ', 'arqade.com'],
+    [' Ask Ubuntu ', 'Ask Ubuntu'],
+    [' HTTP://Arqade.com:8080/questions?q=test#abc ', 'arqade.com'],
+    ['https://user:private@ru.stackoverflow.com/questions', 'ru.stackoverflow.com'],
+  ])('passes only the site identifier from %s', async (site, expected) => {
+    const svc = makeUserResult();
+    mockService(svc);
+    const ctx = createMockContext({ errors: stackexchangeGetUser.errors });
+    await stackexchangeGetUser.handler(stackexchangeGetUser.input.parse({ userId: 1, site }), ctx);
+    expect(svc.getUser).toHaveBeenCalledWith(expect.objectContaining({ site: expected }), ctx);
+  });
+
   it('returns user for a valid user ID', async () => {
     mockService(makeUserResult());
     const ctx = createMockContext({ errors: stackexchangeGetUser.errors });
@@ -79,7 +92,22 @@ describe('stackexchangeGetUser handler', () => {
     expect(result.userId).toBe(1);
     expect(result.displayName).toBe('Jon Skeet');
     expect(result.reputation).toBe(1400000);
+    expect(result).not.toHaveProperty('topAnswers');
   });
+
+  it.each(['', '  ', '.', '..', 'c++;c#', 'python java', 'python,java', 'python/java'])(
+    'rejects invalid tag %j before requesting the profile',
+    async (tag) => {
+      const svc = makeUserResult();
+      mockService(svc);
+      const ctx = createMockContext({ errors: stackexchangeGetUser.errors });
+      const input = stackexchangeGetUser.input.parse({ userId: 1, tag });
+      await expect(stackexchangeGetUser.handler(input, ctx)).rejects.toMatchObject({
+        data: { reason: 'invalid_tag' },
+      });
+      expect(svc.getUser).not.toHaveBeenCalled();
+    },
+  );
 
   it('defaults site to stackoverflow', async () => {
     const svc = makeUserResult();

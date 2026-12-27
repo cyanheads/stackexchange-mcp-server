@@ -42,6 +42,8 @@ export function stackExchangeMethod(url: string): string {
     .replace(/^\/2\.3(?=\/)/, '')
     .replace(/^\/(questions|answers|users|posts)\/-?\d+(?:;-?\d+)*(?=\/|$)/, '/$1/{ids}')
     .replace(/^\/tags\/[^/]+\/top-answerers\/[^/]+$/, '/tags/{tag}/top-answerers/{period}')
+    .replace(/^\/tags\/[^/]+\/info$/, '/tags/{tags}/info')
+    .replace(/^\/users\/\{ids\}\/tags\/[^/]+\/top-answers$/, '/users/{ids}/tags/{tags}/top-answers')
     .replace(/^\/tags\/[^/]+(?=\/faq$)/, '/tags/{tag}');
 }
 

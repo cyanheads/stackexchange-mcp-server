@@ -51,6 +51,85 @@ function expectFailure(result: Result, reason: string) {
   expect(text(result)).toContain(`Recovery: ${hint}`);
 }
 
+it.each([false, true])(
+  'maps sparse revision metadata independently with includeBodies=%s',
+  async (includeBodies) => {
+    const edit = { ...vote, revision_type: 'single_user', post_id: 70968749 };
+    const rollback = { ...edit, post_id: 1732348, is_rollback: true };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      page([
+        {
+          ...edit,
+          revision_number: 4,
+          last_title: 'A &amp; B',
+          title: 'C &amp; D',
+          last_tags: ['python', 'python-polars'],
+          tags: ['python', 'dataframe', 'python-polars'],
+          is_rollback: false,
+        },
+        { ...edit, revision_number: 1, tags: ['python-polars'] },
+        { ...rollback, revision_number: 11 },
+        { ...rollback, revision_number: 7, last_tags: ['regex', 'html'], tags: ['regex'] },
+        { ...edit, last_tags: [], last_title: '&amp;lt;' },
+        { ...vote, comment: 'rollback' },
+      ]),
+    );
+    const result = await runToolContract(tool, {
+      postIdOrUrl: [70968749, 1732348, 11227809],
+      includeBodies,
+    });
+    const { revisions } = tool.output.parse(result.structuredContent);
+    expect(revisions).toMatchObject([
+      {
+        previousTitle: 'A & B',
+        title: 'C & D',
+        previousTags: ['python', 'python-polars'],
+        tags: ['python', 'dataframe', 'python-polars'],
+      },
+      { tags: ['python-polars'] },
+      { isRollback: true },
+      { isRollback: true, previousTags: ['regex', 'html'], tags: ['regex'] },
+      { previousTags: [], previousTitle: '&lt;' },
+      { comment: 'rollback' },
+    ]);
+    expect(revisions[0]).not.toHaveProperty('isRollback');
+    expect(revisions[1]).not.toHaveProperty('previousTags');
+    expect(revisions[2]).not.toHaveProperty('tags');
+    expect(revisions[4]).not.toHaveProperty('title');
+    expect(revisions[5]).not.toHaveProperty('isRollback');
+    const output = text(result);
+    expect(output).toContain('Previous title: A & B\n\nTitle: C & D');
+    expect(output).toContain(
+      'Previous tags: python, python-polars\n\nTags: python, dataframe, python-polars',
+    );
+    expect(output).toContain('Previous tags: regex, html\n\nTags: regex');
+    expect(output.match(/Rollback: true/g)).toHaveLength(2);
+  },
+);
+
+it('uses the resolved site for links in comments and revision bodies', async () => {
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    page([
+      {
+        ...answer,
+        comment: '<a href="/q/2">see</a> <kbd>`</kbd>',
+        body: '<blockquote><pre>  x\n y</pre></blockquote><img src="/img/a" alt="chart">',
+      },
+    ]),
+  );
+  const result = await runToolContract(tool, {
+    postIdOrUrl: 70974264,
+    site: 'unix.meta',
+    includeBodies: true,
+  });
+  const comment = '[see](https://unix.meta.stackexchange.com/q/2) `` ` ``';
+  const bodyMarkdown =
+    '> ```\n>   x\n>  y\n> ```\n\n![chart](https://unix.meta.stackexchange.com/img/a)';
+  expect(result.structuredContent).toMatchObject({ revisions: [{ comment, bodyMarkdown }] });
+  expect(text(result)).toContain(comment);
+  expect(text(result)).toContain(bodyMarkdown);
+});
+
 it('keeps interleaved events and ties in API order, including vote events and title-only edits', async () => {
   const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
     page(
@@ -283,11 +362,43 @@ it.each([
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it.each([31, 100, 101])(
+  'combines post URLs and IDs on a matching site URL with size %i',
+  async (pageSize) => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(page([answer, vote]));
+    const result = await runToolContract(tool, {
+      postIdOrUrl: ['https://stackoverflow.com/q/11227809', 70974264],
+      site: 'https://stackoverflow.com/questions?private',
+      page: 2,
+      pageSize,
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+    const size = pageSize === 101 ? 100 : pageSize;
+    const params = new URL(String(fetch.mock.calls[0]?.[0])).searchParams;
+    expect(params.get('site')).toBe('stackoverflow.com');
+    expect(params.get('pagesize')).toBe(String(size));
+    expect(result.structuredContent).toMatchObject({ pageSize: size });
+    expect(text(result)).toContain(`page size ${size}`);
+    expect(JSON.stringify(result)).not.toContain('private');
+    if (pageSize === 101) {
+      expect(result.structuredContent).toHaveProperty(
+        'notice',
+        'Reduced pageSize from 101 to 100.',
+      );
+      expect(text(result)).toContain('Reduced pageSize from 101 to 100');
+    } else {
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(text(result)).not.toContain('Reduced pageSize');
+    }
+  },
+);
+
 it.each([
   { postIdOrUrl: [] },
   { postIdOrUrl: Array(101).fill('1') },
   { postIdOrUrl: 1, page: 0 },
-  { postIdOrUrl: 1, pageSize: 31 },
+  { postIdOrUrl: 1, pageSize: 0 },
+  { postIdOrUrl: 1, pageSize: 1.5 },
   { postIdOrUrl: -3 },
 ])('rejects invalid batch or page arguments', async (input) => {
   const fetch = vi.spyOn(globalThis, 'fetch');
@@ -298,6 +409,7 @@ it.each([
 it.each([
   { postIdOrUrl: ['https://stackoverflow.com/q/4', 'https://unix.stackexchange.com/a/12'] },
   { postIdOrUrl: [32, 'https://unix.stackexchange.com/a/12'], site: 'stackoverflow' },
+  { postIdOrUrl: [32, 'https://unix.stackexchange.com/a/12'], site: 'https://stackoverflow.com/' },
 ])('rejects ambiguous or mixed sites before dispatch', async (input) => {
   const fetch = vi.spyOn(globalThis, 'fetch');
   expectFailure(await runToolContract(tool, input), 'mixed_sites');
@@ -307,6 +419,8 @@ it.each([
 it.each([
   ['quota_exceeded', () => page([], false, 0)],
   ['upstream_unavailable', () => page([{ post_id: 3 }])],
+  ['upstream_unavailable', () => page([{ ...vote, last_tags: [4] }])],
+  ['upstream_unavailable', () => page([{ ...vote, is_rollback: 'false' }])],
   [
     'invalid_parameter',
     () =>

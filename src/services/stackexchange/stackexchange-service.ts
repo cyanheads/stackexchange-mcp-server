@@ -17,6 +17,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, type RetryAttempt, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { parseTaggedAnswers, selectTaggedAnswers } from './answer-row.js';
 import { decodeHtmlEntities, normalizeHtml } from './html-normalizer.js';
 import {
   type SeAttempt,
@@ -24,6 +25,7 @@ import {
   stackExchangeMethod,
   throttled,
 } from './stackexchange-pacer.js';
+import { validTag } from './tag.js';
 import type {
   SeAnswer,
   SeComment,
@@ -38,8 +40,8 @@ const BASE_URL = 'https://api.stackexchange.com/2.3';
 const REQUEST_TIMEOUT_MS = 30_000;
 /** Bound each display-name lookup page while it occupies the only dispatch slot. */
 const SITE_RECOVERY_TIMEOUT_MS = 2_000;
-/** Limit optional long-link enrichment so a stalled body cannot monopolize dispatch. */
-const LINKED_LOOKUP_BUDGET_MS = 2_000;
+/** Optional enrichment shares a short deadline so a stalled body cannot monopolize dispatch. */
+const OPTIONAL_LOOKUP_BUDGET_MS = 2_000;
 /** Leave headroom within a typical 60-second client timeout, including queue and backoff. */
 const OPERATION_DEADLINE_MS = 50_000;
 /**
@@ -49,11 +51,11 @@ const OPERATION_DEADLINE_MS = 50_000;
  */
 const DEADLINE_MARGIN_MS = 1_000;
 
-/** Page size for the /sites walk — 100 is the SE maximum. */
-const SITES_PAGE_SIZE = 100;
+/** Unlike post methods, /sites permits a page large enough for the whole network. */
+const SITES_PAGE_SIZE = 1000;
 
 /**
- * Hard stop for the /sites walk. The network is ~365 sites (4 pages) today; the
+ * Hard stop for the /sites walk. The network fits on one page today. The
  * ceiling exists so a `has_more` that never clears cannot spin, not to cap the
  * result — hitting it sets `truncated` so the caller learns the list is partial.
  */
@@ -75,6 +77,14 @@ const sitePageSchema = z.object({
     }),
   ),
 });
+
+type Quota = Pick<SeWrapper<unknown>, 'quota_remaining' | 'quota_max'>;
+
+interface ReadAttempt extends SeAttempt {
+  /** Record a complete pair before a partial response or exhausted allowance ends a lookup. */
+  onQuota?: (quota: Quota) => void;
+  timeoutMs?: number;
+}
 
 interface SiteSelection {
   siteNotice?: string;
@@ -109,17 +119,19 @@ const SE_USER_FILTER = '!fgp_FAe)vSKeMW4GBo(u*a)doNjyqH*B';
  * Built with `base=none`, so it returns ONLY these fields — every field the
  * normalizeQuestion mapping reads must be listed:
  *   wrapper:  .backoff .error_id .error_message .error_name .has_more .items
- *             .quota_max .quota_remaining
+ *             .quota_max .quota_remaining .total
  *   question: question_id title link score answer_count is_answered tags
  *             creation_date last_activity_date body_markdown closed_reason closed_date
- *             view_count accepted_answer_id
+ *             view_count accepted_answer_id content_license migrated_to
+ *   migration_info: question_id on_date other_site
+ *   site: api_site_parameter site_url
  *
  * Regenerate by re-requesting /filters/create with `base=none` and that
  * `include` list, then confirm the response's `included_fields` echoes every
  * one back — a field name SE does not recognize is dropped silently, so a call
  * that merely succeeds proves nothing.
  */
-const SE_SEARCH_FILTER = '!m9aa)9(5GUKgWVuYNp2gts';
+const SE_SEARCH_FILTER = '!4_YYhc6yhQ5gBQb9izyNDrwPRNfT*oyzG';
 
 /** Extends withbody with closed_details.original_questions and its nested original_question fields. */
 const SE_THREAD_FILTER = '!2vHqlW)1idY*y*4O4HFN67yFvg7vfdDXn)ZlC0*rKy';
@@ -339,9 +351,7 @@ const answerIdOrParameter: BadParameterMapping = (field) =>
  * Non-retryable: a re-send draws a throttle against the same spent quota and
  * discards the page SE already served.
  */
-function assertQuotaRemaining(
-  wrapper: Pick<SeWrapper<unknown>, 'quota_max' | 'quota_remaining'>,
-): void {
+function assertQuotaRemaining(wrapper: Quota): void {
   if (wrapper.quota_remaining !== 0) return;
   throw rateLimited('Stack Exchange API quota exhausted.', {
     reason: 'quota_exceeded',
@@ -354,21 +364,34 @@ function assertQuotaRemaining(
 /** The wait a `throttle_violation` message states: "…more requests available in N seconds". */
 const THROTTLE_WAIT_SECONDS = /available in (\d+) seconds?/i;
 
-/** Seconds a `Retry-After` header value names, as delta-seconds or an HTTP-date. */
-function retryAfterSeconds(header: unknown): number | undefined {
-  if (typeof header !== 'string') return;
-  const value = header.trim();
-  if (/^\d+$/.test(value)) return Number(value);
-  const at = Date.parse(value);
-  return Number.isNaN(at) ? undefined : Math.ceil((at - Date.now()) / 1000);
-}
-
 /**
  * Hold the attempt's remaining budget as an absolute instant, so every chained
  * request in it draws on one deadline rather than restarting a duration.
  */
 function seAttempt({ signal, remainingMs }: RetryAttempt): SeAttempt {
   return { signal, deadlineAt: Date.now() + remainingMs - DEADLINE_MARGIN_MS };
+}
+
+/** Share one timer across queueing, dispatch, body reads and all follow-up requests. */
+function optionalLookup(
+  attempt: SeAttempt,
+  onQuota?: (quota: Quota) => void,
+): ReadAttempt & Disposable {
+  const now = Date.now();
+  const deadlineAt = Math.min(attempt.deadlineAt, now + OPTIONAL_LOOKUP_BUDGET_MS);
+  const deadline = new AbortController();
+  const expire = () =>
+    deadline.abort(new DOMException('Optional lookup timed out.', 'TimeoutError'));
+  const timer = deadlineAt > now ? setTimeout(expire, deadlineAt - now) : undefined;
+  if (timer === undefined) expire();
+  return {
+    deadlineAt,
+    signal: AbortSignal.any([attempt.signal, deadline.signal]),
+    ...(onQuota && { onQuota }),
+    [Symbol.dispose]() {
+      clearTimeout(timer);
+    },
+  };
 }
 
 export interface SearchQuestionsOptions {
@@ -383,6 +406,7 @@ export interface SearchQuestionsOptions {
   site: string;
   sort?: 'relevance' | 'votes' | 'activity' | 'newest';
   tags?: string[];
+  unansweredOnly?: boolean;
 }
 
 /** A question reference can carry an answer hint. A short answer URL has no question ID yet. */
@@ -390,6 +414,8 @@ export type ThreadTarget =
   { questionId: number; answerId?: number } | { questionId?: never; answerId: number };
 
 export type GetThreadOptions = ThreadTarget & {
+  /** Only an unqualified number can be either a question or an answer. */
+  bareId?: boolean;
   apiKey?: string;
   /**
    * Site to read from instead when Stack Exchange answers `site` with "No site
@@ -409,6 +435,7 @@ export type GetThreadOptions = ThreadTarget & {
 export interface GetUserOptions {
   apiKey?: string;
   site: string;
+  tag?: string;
   userId: number;
 }
 
@@ -431,6 +458,7 @@ export interface NormalizedQuestion {
   answerCount: number;
   closedDate?: string;
   closedReason?: string;
+  contentLicense?: string;
   /** ISO 8601 timestamp of when the question was asked. */
   creationDate?: string;
   excerpt?: string;
@@ -438,6 +466,7 @@ export interface NormalizedQuestion {
   /** ISO 8601 timestamp of the question's most recent activity. */
   lastActivityDate?: string;
   link: string;
+  migratedTo?: { site: string; questionId: number; link: string; date: string };
   questionId: number;
   score: number;
   tags: string[];
@@ -449,8 +478,10 @@ export interface NormalizedQuestion {
 export interface NormalizedComment {
   authorLink?: string;
   authorName?: string;
+  authorUserId?: number;
   bodyMarkdown: string;
   commentId: number;
+  contentLicense?: string;
   /** ISO 8601 timestamp of when the comment was posted. */
   creationDate?: string;
   score: number;
@@ -470,8 +501,26 @@ interface CommentState {
   commentsTruncated?: boolean;
 }
 
+interface PostMetadata {
+  communityOwnedDate?: string;
+  contentLicense?: string;
+  lastEditDate?: string;
+  lockedDate?: string;
+}
+
+function postMetadata(post: SeQuestion | SeAnswer): PostMetadata {
+  return {
+    ...(post.content_license !== undefined && { contentLicense: post.content_license }),
+    ...(post.last_edit_date !== undefined && { lastEditDate: toIsoDate(post.last_edit_date) }),
+    ...(post.locked_date !== undefined && { lockedDate: toIsoDate(post.locked_date) }),
+    ...(post.community_owned_date !== undefined && {
+      communityOwnedDate: toIsoDate(post.community_owned_date),
+    }),
+  };
+}
+
 /** Normalized answer for thread output. */
-export interface NormalizedAnswer extends CommentState {
+export interface NormalizedAnswer extends CommentState, PostMetadata {
   answerId: number;
   authorLink?: string;
   authorName?: string;
@@ -489,7 +538,8 @@ export interface NormalizedAnswer extends CommentState {
 /** Normalized thread for tool output. */
 export interface NormalizedThread
   extends CommentState,
-    Pick<NormalizedQuestion, 'closedDate' | 'closedReason'> {
+    PostMetadata,
+    Pick<NormalizedQuestion, 'closedDate' | 'closedReason' | 'migratedTo'> {
   acceptedAnswerId?: number;
   answerCount: number;
   answers: NormalizedAnswer[];
@@ -542,8 +592,23 @@ export interface NormalizedSite {
 }
 
 /** The API can omit either closure field independently. */
-function questionClosure(q: SeQuestion): Pick<NormalizedQuestion, 'closedReason' | 'closedDate'> {
+function questionClosure(
+  q: SeQuestion,
+): Pick<NormalizedQuestion, 'closedReason' | 'closedDate' | 'migratedTo'> {
+  const migration = q.migrated_to;
+  const destination = migration?.other_site;
   return {
+    ...(destination?.api_site_parameter &&
+      destination.site_url &&
+      migration?.question_id &&
+      migration.on_date !== undefined && {
+        migratedTo: {
+          site: destination.api_site_parameter,
+          questionId: migration.question_id,
+          link: new URL(`/q/${migration.question_id}`, destination.site_url).href,
+          date: toIsoDate(migration.on_date),
+        },
+      }),
     ...(q.closed_reason !== undefined && { closedReason: decodeHtmlEntities(q.closed_reason) }),
     ...(q.closed_date !== undefined && { closedDate: toIsoDate(q.closed_date) }),
   };
@@ -570,6 +635,7 @@ function normalizeQuestion(q: SeQuestion): NormalizedQuestion {
     score: q.score,
     answerCount: q.answer_count,
     isAnswered: q.is_answered,
+    ...(q.content_license !== undefined && { contentLicense: q.content_license }),
     ...(q.accepted_answer_id !== undefined && { acceptedAnswerId: q.accepted_answer_id }),
     ...(q.view_count !== undefined && { viewCount: q.view_count }),
     ...questionClosure(q),
@@ -590,11 +656,13 @@ function normalizeQuestion(q: SeQuestion): NormalizedQuestion {
  * `normalizeHtml` pass. Comments carry inline markup only (`<code>`, `<a>`,
  * `<b>`), which that pipeline already covers.
  */
-function normalizeComment(c: SeComment): NormalizedComment {
+function normalizeComment(c: SeComment, link: string): NormalizedComment {
   return {
     commentId: c.comment_id,
     score: c.score,
-    bodyMarkdown: normalizeHtml(c.body ?? ''),
+    bodyMarkdown: normalizeHtml(c.body ?? '', link),
+    ...(c.owner?.user_id !== undefined && { authorUserId: c.owner.user_id }),
+    ...(c.content_license !== undefined && { contentLicense: c.content_license }),
     ...(c.owner?.display_name ? { authorName: decodeHtmlEntities(c.owner.display_name) } : {}),
     ...(c.owner?.link ? { authorLink: c.owner.link } : {}),
     ...(c.creation_date !== undefined ? { creationDate: toIsoDate(c.creation_date) } : {}),
@@ -607,9 +675,9 @@ function normalizeComment(c: SeComment): NormalizedComment {
  * SE orders each page newest-first across all included posts. The slice can
  * establish a post's complete comment list only on page one with no next page.
  */
-function takeComments(items: SeComment[], partial: boolean): CommentState {
+function takeComments(items: SeComment[], partial: boolean, link: string): CommentState {
   return {
-    comments: items.map(normalizeComment),
+    comments: items.map((item) => normalizeComment(item, link)),
     ...(partial ? { commentsTruncated: true } : {}),
   };
 }
@@ -617,7 +685,12 @@ function takeComments(items: SeComment[], partial: boolean): CommentState {
 export class StackExchangeService {
   private readonly apiKey: string | undefined;
   private readonly pacer = new StackExchangePacer();
-  private catalog?: { expiresAt: number; sites: NormalizedSite[] };
+  private catalog?: {
+    expiresAt: number;
+    sites: NormalizedSite[];
+    quotaRemaining: number;
+    quotaMax: number;
+  };
 
   constructor(_config: AppConfig, _storage: StorageService, apiKey?: string) {
     this.apiKey = apiKey;
@@ -651,12 +724,12 @@ export class StackExchangeService {
   private fetchSe<T>(
     url: string,
     ctx: Context,
-    attempt: SeAttempt & { timeoutMs?: number },
+    attempt: ReadAttempt,
     badParameter: BadParameterMapping = invalidParameter,
   ): Promise<SeWrapper<T>> {
     const method = stackExchangeMethod(url);
     return this.pacer.run(method, attempt, () =>
-      this.fetchEnvelope<T>(url, method, ctx, attempt.signal, badParameter, attempt.timeoutMs),
+      this.fetchEnvelope<T>(url, method, ctx, attempt, badParameter),
     );
   }
 
@@ -665,9 +738,8 @@ export class StackExchangeService {
     url: string,
     method: string,
     ctx: Context,
-    signal: AbortSignal,
+    { signal, timeoutMs = REQUEST_TIMEOUT_MS, onQuota }: ReadAttempt,
     badParameter: BadParameterMapping,
-    timeoutMs = REQUEST_TIMEOUT_MS,
   ): Promise<SeWrapper<T>> {
     let response: Response;
     try {
@@ -680,11 +752,14 @@ export class StackExchangeService {
         expectedStatuses: [400, 429],
       });
     } catch (error) {
-      // A bare 429. A wait it names in Retry-After holds every later request.
+      // The framework converts both Retry-After forms to whole seconds.
+      const retryAfter =
+        error instanceof McpError && typeof error.data?.retryAfter === 'number'
+          ? error.data.retryAfter
+          : undefined;
       if (error instanceof McpError && error.data?.status === 429) {
-        const seconds = retryAfterSeconds(error.data.retryAfter);
-        if (seconds !== undefined) this.pacer.extendBackoff(seconds);
-        throw throttled(seconds, { status: 429 }, error);
+        if (retryAfter !== undefined) this.pacer.extendBackoff(retryAfter);
+        throw throttled(retryAfter, { status: 429 }, error);
       }
       // SE returns HTTP 400 with a JSON error envelope for every method error.
       if (
@@ -703,8 +778,7 @@ export class StackExchangeService {
           // The message names the wait — hours once the IP's daily quota is
           // spent — else Retry-After may; either holds every later request.
           const stated = THROTTLE_WAIT_SECONDS.exec(errObj.error_message)?.[1];
-          const seconds =
-            stated === undefined ? retryAfterSeconds(error.data.retryAfter) : Number(stated);
+          const seconds = stated === undefined ? retryAfter : Number(stated);
           if (seconds !== undefined) this.pacer.extendBackoff(seconds);
           throw throttled(seconds, envelope, error);
         }
@@ -773,7 +847,20 @@ export class StackExchangeService {
       );
     }
 
+    if (wrapper === null || typeof wrapper !== 'object' || Array.isArray(wrapper)) {
+      throw serviceUnavailable('Stack Exchange returned an invalid response envelope.', {
+        reason: 'upstream_unavailable',
+      });
+    }
     if (wrapper.backoff && wrapper.backoff > 0) this.pacer.extendBackoff(wrapper.backoff, method);
+
+    if (typeof wrapper.quota_remaining === 'number' && typeof wrapper.quota_max === 'number') {
+      onQuota?.(wrapper);
+      if (this.catalog) {
+        this.catalog.quotaRemaining = wrapper.quota_remaining;
+        this.catalog.quotaMax = wrapper.quota_max;
+      }
+    }
 
     ctx.log.debug('SE quota', {
       quota_remaining: wrapper.quota_remaining,
@@ -827,22 +914,18 @@ export class StackExchangeService {
     ctx: Context,
     attempt: SeAttempt,
   ) {
-    if (!this.catalog || Date.now() >= this.catalog.expiresAt) {
-      const { sites, truncated } = await this.walkSites(ctx, {
-        ...attempt,
-        timeoutMs: SITE_RECOVERY_TIMEOUT_MS,
-      });
-      attempt.signal.throwIfAborted();
-      if (truncated || sites.some((s) => !s.siteType)) {
-        throw validationError(
-          'The Stack Exchange site catalog is incomplete. Pass an apiSiteParameter or domain.',
-          { reason: 'invalid_site' },
-        );
-      }
-      this.catalog = { sites, expiresAt: Date.now() + SITE_CACHE_TTL_MS };
+    const { sites, truncated } = await this.walkSites(ctx, {
+      ...attempt,
+      timeoutMs: SITE_RECOVERY_TIMEOUT_MS,
+    });
+    if (truncated || sites.some((s) => !s.siteType)) {
+      throw validationError(
+        'The Stack Exchange site catalog is incomplete. Pass an apiSiteParameter or domain.',
+        { reason: 'invalid_site' },
+      );
     }
     const key = normalizeLabel(name);
-    const candidates = this.catalog.sites.filter(
+    const candidates = sites.filter(
       (s) => s.siteType === 'main_site' && normalizeLabel(s.name) === key,
     );
     const [match] = candidates;
@@ -862,7 +945,6 @@ export class StackExchangeService {
     opts: {
       /** Preserve the operation callers see in retry failures for existing endpoints. */
       operation?: 'searchQuestions' | 'getTagFaq';
-      path: string;
       site: string;
       siteFromUrl?: boolean;
       fallbackSite?: string;
@@ -870,33 +952,73 @@ export class StackExchangeService {
       pageSize: number;
       filter?: string;
       params?: Record<string, string | number | boolean | undefined>;
-    },
+    } & ({ path: string; tags?: string[] } | { tagPath: (tag: string) => string; tags: [string] }),
     ctx: Context,
   ) {
     const primary = this.primaryRead(opts, ctx);
     return withRetry(
       async (retry) => {
         const attempt = seAttempt(retry);
-        const { value: wrapper, ...selection } = await primary(attempt, (site) =>
+        const read = (site: string, tags = opts.tags, request: ReadAttempt = attempt) =>
           this.fetchSe<T>(
-            this.buildUrl(opts.path, {
+            this.buildUrl('path' in opts ? opts.path : opts.tagPath(tags?.[0] ?? opts.tags[0]), {
               ...opts.params,
+              ...('path' in opts && tags && { tagged: tags.join(';') }),
               site,
               page: opts.page,
               pagesize: opts.pageSize,
               filter: opts.filter,
             }),
             ctx,
-            attempt,
-          ),
-        );
-        assertQuotaRemaining(wrapper);
+            request,
+          );
+        const { value, ...selection } = await primary(attempt, read);
+        assertQuotaRemaining(value);
+        let wrapper = value;
+        let quota: Quota = value;
+        let tagNotice: string | undefined;
+        let appliedTags: string[] | undefined;
+        if (!value.items.length && !value.has_more && (opts.page ?? 1) === 1 && opts.tags?.length) {
+          using budget = optionalLookup(attempt, (latest) => {
+            quota = latest;
+          });
+          try {
+            const resolved = await this.resolvePageTags(opts.tags, selection.siteUsed, ctx, budget);
+            tagNotice = resolved.notice;
+            if (resolved.tags) {
+              const canonical = await read(selection.siteUsed, resolved.tags, budget);
+              assertQuotaRemaining(canonical);
+              if (
+                !Array.isArray(canonical.items) ||
+                canonical.items.some((item) => item === null || typeof item !== 'object') ||
+                typeof canonical.has_more !== 'boolean' ||
+                typeof canonical.quota_max !== 'number' ||
+                typeof canonical.quota_remaining !== 'number'
+              ) {
+                throw serviceUnavailable(
+                  'Stack Exchange returned an incomplete tag results page.',
+                  { reason: 'upstream_unavailable' },
+                );
+              }
+              appliedTags = resolved.tags;
+              wrapper = canonical;
+            }
+          } catch (error) {
+            if (attempt.signal.aborted) throw error;
+            if (!(error instanceof McpError) && !budget.signal.aborted) throw error;
+            const delay = error instanceof McpError ? error.data?.retryAfter : undefined;
+            tagNotice = `Could not verify the tags. Results cover the original names only.${typeof delay === 'number' ? ` Retry in ${delay} seconds.` : ''}`;
+          }
+        }
         return {
           ...selection,
+          ...(tagNotice && { tagNotice }),
+          ...(appliedTags && { appliedTags }),
+          ...(wrapper.total != null && { totalMatches: wrapper.total }),
           items: wrapper.items,
           hasMore: wrapper.has_more,
-          quotaRemaining: wrapper.quota_remaining,
-          quotaMax: wrapper.quota_max,
+          quotaRemaining: quota.quota_remaining,
+          quotaMax: quota.quota_max,
         };
       },
       {
@@ -912,14 +1034,15 @@ export class StackExchangeService {
   /**
    * Search questions (no bodies). `appliedSort` is the ordering the results
    * carry, in the `sort` option's own vocabulary (`newest`, never SE's
-   * `creation`); it differs from the requested sort only when minScore forced
-   * `votes`.
+   * `creation`). A score threshold forces votes and unanswered has no relevance sort.
    */
   async searchQuestions(
     opts: SearchQuestionsOptions,
     ctx: Context,
   ): Promise<
     SiteSelection & {
+      totalMatches?: number;
+      tagNotice?: string;
       questions: NormalizedQuestion[];
       quotaRemaining: number;
       quotaMax: number;
@@ -934,22 +1057,30 @@ export class StackExchangeService {
      * facade then maps to SE's `creation` (SE accepts only
      * activity|creation|votes|relevance); every other value passes through 1:1.
      */
-    const appliedSort = opts.minScore !== undefined ? 'votes' : (opts.sort ?? 'relevance');
+    const requested = opts.sort ?? 'relevance';
+    const appliedSort =
+      opts.minScore !== undefined
+        ? 'votes'
+        : opts.unansweredOnly && requested === 'relevance'
+          ? 'activity'
+          : requested;
     const sort = appliedSort === 'newest' ? 'creation' : appliedSort;
 
     const { items, ...page } = await this.getPage<SeQuestion>(
       {
         operation: 'searchQuestions',
-        path: '/search/advanced',
+        path: opts.unansweredOnly ? '/questions/unanswered' : '/search/advanced',
+        ...(opts.tags && { tags: opts.tags }),
         site: opts.site,
         page: opts.page,
         pageSize: opts.pageSize ?? 10,
         filter: SE_SEARCH_FILTER,
         params: {
-          q: opts.query,
+          ...(!opts.unansweredOnly && {
+            q: opts.query,
+            accepted: opts.acceptedOnly ? 'True' : undefined,
+          }),
           sort,
-          tagged: opts.tags?.join(';'),
-          accepted: opts.acceptedOnly ? 'True' : undefined,
           min: opts.minScore,
         },
       },
@@ -967,6 +1098,7 @@ export class StackExchangeService {
   ): Promise<
     SiteSelection & {
       thread: NormalizedThread;
+      resolvedAnswerId?: number;
       answersHaveMore: boolean;
       questionCommentsHaveMore: boolean;
       answerCommentsHaveMore: boolean;
@@ -1029,15 +1161,26 @@ export class StackExchangeService {
           questionWrapper = value;
         }
         const site = selection.siteUsed;
-        const questionPath = `/questions/${questionId}`;
 
         // Before the next request: one sent against a spent quota draws a
         // throttle_violation, which would surface as `throttled` instead.
         assertQuotaRemaining(questionWrapper);
 
+        if (opts.bareId && opts.questionId !== undefined && questionWrapper.items.length === 0) {
+          const answer = await fetchAnswer(opts.questionId, site, answerIdOrParameter);
+          assertQuotaRemaining(answer);
+          linkedAnswer = answer.items.find((row) => row.answer_id === opts.questionId);
+          if (linkedAnswer) {
+            questionId = linkedAnswer.question_id;
+            questionWrapper = await fetchQuestion(site);
+            assertQuotaRemaining(questionWrapper);
+          }
+        }
+        const questionPath = `/questions/${questionId}`;
         const q = questionWrapper.items[0];
         if (!q) {
-          throw notFound(`Question ID ${questionId} not found on site "${site}".`, {
+          const kind = opts.bareId && !linkedAnswer ? 'Question or answer' : 'Question';
+          throw notFound(`${kind} ID ${questionId} not found on site "${site}".`, {
             reason: 'question_not_found',
             questionId,
             site,
@@ -1058,7 +1201,7 @@ export class StackExchangeService {
           questionIdOrParameter,
         );
         // Optional reads can fail. Keep quota from the last wrapper we received.
-        let quota: Pick<SeWrapper<unknown>, 'quota_remaining' | 'quota_max'> = answersWrapper;
+        let quota: Quota = answersWrapper;
 
         // The answers page is sorted by votes, so an accepted answer ranked below
         // the top-maxAnswers is never in it. Pull it explicitly and merge it in —
@@ -1111,7 +1254,7 @@ export class StackExchangeService {
           for (const id of ids) {
             const own = grouped.get(id);
             // Even a terminal later page cannot establish that a post has no comments.
-            if (own || !partial) answerComments.set(id, takeComments(own ?? [], partial));
+            if (own || !partial) answerComments.set(id, takeComments(own ?? [], partial, q.link));
           }
         };
         if (opts.includeComments) {
@@ -1126,6 +1269,7 @@ export class StackExchangeService {
           questionComments = takeComments(
             questionCommentsWrapper.items,
             commentsPage > 1 || questionCommentsHaveMore,
+            q.link,
           );
           const ids = [...answerItems.keys()].sort((a, b) => a - b);
           for (let offset = 0; offset < ids.length; offset += MAX_IDS_PER_REQUEST) {
@@ -1137,14 +1281,7 @@ export class StackExchangeService {
         if (requestedAnswerId !== undefined && !answerItems.has(requestedAnswerId)) {
           // A long URL already identified a usable question. Complete its normal
           // reads first so an optional lookup's backoff cannot block them.
-          const now = Date.now();
-          const deadlineAt = Math.min(attempt.deadlineAt, now + LINKED_LOOKUP_BUDGET_MS);
-          const deadline = new AbortController();
-          const expire = () =>
-            deadline.abort(new DOMException('Linked lookup timed out.', 'TimeoutError'));
-          const timer = deadlineAt > now ? setTimeout(expire, deadlineAt - now) : undefined;
-          if (timer === undefined) expire();
-          const budget = { deadlineAt, signal: AbortSignal.any([attempt.signal, deadline.signal]) };
+          using budget = optionalLookup(attempt);
           try {
             assertQuotaRemaining(quota);
             const wrapper = await fetchAnswer(requestedAnswerId, site, undefined, budget);
@@ -1164,8 +1301,6 @@ export class StackExchangeService {
             if (ctx.signal.aborted) throw error;
             if (!(error instanceof McpError) && !budget.signal.aborted) throw error;
             linkedLookupFailed = answerItems.has(requestedAnswerId) ? 'comments' : 'answer';
-          } finally {
-            clearTimeout(timer);
           }
         }
 
@@ -1179,7 +1314,8 @@ export class StackExchangeService {
           answerId: a.answer_id,
           score: a.score,
           isAccepted: a.is_accepted,
-          bodyMarkdown: normalizeHtml(a.body ?? ''),
+          ...postMetadata(a),
+          bodyMarkdown: normalizeHtml(a.body ?? '', q.link),
           ...answerComments.get(a.answer_id),
           ...(a.owner?.display_name
             ? { authorName: decodeHtmlEntities(a.owner.display_name) }
@@ -1196,6 +1332,7 @@ export class StackExchangeService {
         const originals = q.closed_details?.original_questions;
         const thread: NormalizedThread = {
           ...questionClosure(q),
+          ...postMetadata(q),
           ...(originals !== undefined && {
             duplicateOf: originals.map((original) => ({
               questionId: original.question_id,
@@ -1211,7 +1348,7 @@ export class StackExchangeService {
           link: q.link,
           score: q.score,
           tags: q.tags,
-          bodyMarkdown: normalizeHtml(q.body ?? ''),
+          bodyMarkdown: normalizeHtml(q.body ?? '', q.link),
           ...(q.owner?.display_name
             ? { authorName: decodeHtmlEntities(q.owner.display_name) }
             : {}),
@@ -1229,6 +1366,7 @@ export class StackExchangeService {
 
         return {
           thread,
+          ...(opts.bareId && linkedAnswer && { resolvedAnswerId: linkedAnswer.answer_id }),
           answersHaveMore: answersWrapper.has_more,
           questionCommentsHaveMore,
           answerCommentsHaveMore,
@@ -1254,6 +1392,9 @@ export class StackExchangeService {
     ctx: Context,
   ): Promise<
     SiteSelection & {
+      totalMatches?: number;
+      tagNotice?: string;
+      appliedTags?: string[];
       questions: NormalizedQuestion[];
       quotaRemaining: number;
       quotaMax: number;
@@ -1263,7 +1404,9 @@ export class StackExchangeService {
     const { items, ...page } = await this.getPage<SeQuestion>(
       {
         operation: 'getTagFaq',
-        path: `/tags/${encodeURIComponent(opts.tag)}/faq`,
+        tagPath: (tag) => `/tags/${encodeURIComponent(tag)}/faq`,
+        tags: [opts.tag],
+        filter: '!SyjNqbwGU2NWZ210M0',
         site: opts.site,
         page: opts.page,
         pageSize: opts.pageSize ?? 10,
@@ -1273,13 +1416,90 @@ export class StackExchangeService {
     return { ...page, questions: items.map(normalizeQuestion) };
   }
 
-  /** Fetch a user profile + top tags. */
+  /** A batch proves exact names, but synonyms collapse and the response has no input indices. */
+  private async resolvePageTags(tags: string[], site: string, ctx: Context, attempt: ReadAttempt) {
+    const names = [...new Set(tags)];
+    const invalid = names.filter((tag) => !validTag(tag));
+    if (invalid.length) {
+      return { notice: `Check tag spelling and pass one tag per entry: ${invalid.join(', ')}.` };
+    }
+    const replacements = new Map<string, string>();
+    const missing: string[] = [];
+    for (let offset = 0; offset < names.length; offset += MAX_IDS_PER_REQUEST) {
+      const batch = names.slice(offset, offset + MAX_IDS_PER_REQUEST);
+      let known: Set<string> | undefined;
+      if (batch.length > 1) {
+        const info = await this.tagInfo(batch, site, ctx, attempt);
+        known = new Set(info.items.map((item) => item.name));
+        if (!known.size) {
+          missing.push(...batch);
+          continue;
+        }
+      }
+      for (const name of batch) {
+        if (known?.has(name)) {
+          replacements.set(name, name);
+          continue;
+        }
+        const resolved = await this.resolveTag(name, site, ctx, attempt);
+        if (resolved.name) replacements.set(name, resolved.name);
+        else missing.push(name);
+      }
+    }
+    if (missing.length) return { notice: `Unknown tags on ${site}: ${missing.join(', ')}.` };
+    const changes = [...replacements].filter(([from, to]) => from !== to);
+    if (!changes.length) return {};
+    const canonical = [...new Set(replacements.values())];
+    return {
+      tags: canonical,
+      notice: `Used canonical tags (${changes.map(([from, to]) => `${from} → ${to}`).join(', ')}). Use ${canonical.join(', ')} on later pages.`,
+    };
+  }
+
+  private async tagInfo(tags: string[], site: string, ctx: Context, attempt: ReadAttempt) {
+    const wrapper = await this.fetchSe<unknown>(
+      this.buildUrl(`/tags/${tags.map(encodeURIComponent).join(';')}/info`, {
+        site,
+        ...(tags.length > 1 && { pagesize: MAX_IDS_PER_REQUEST }),
+      }),
+      ctx,
+      attempt,
+    );
+    assertQuotaRemaining(wrapper);
+    const parsed = z
+      .object({
+        items: z.array(z.object({ name: z.string().refine(validTag) })).max(tags.length),
+        has_more: z.literal(false),
+        quota_remaining: z.number(),
+        quota_max: z.number(),
+      })
+      .safeParse(wrapper);
+    if (!parsed.success) {
+      throw serviceUnavailable(
+        'Stack Exchange returned incomplete tag information.',
+        {
+          reason: 'upstream_unavailable',
+        },
+        { cause: parsed.error },
+      );
+    }
+    return parsed.data;
+  }
+
+  /** Stack Exchange returns the canonical name even for a synonym. */
+  private async resolveTag(tag: string, site: string, ctx: Context, attempt: ReadAttempt) {
+    const { items, quota_remaining, quota_max } = await this.tagInfo([tag], site, ctx, attempt);
+    return { name: items[0]?.name, quota_remaining, quota_max };
+  }
+
+  /** Fetch a user profile, answer tags and optionally the user's strongest answers in one tag. */
   getUser(
     opts: GetUserOptions,
     ctx: Context,
   ): Promise<
     SiteSelection & {
       user: NormalizedUser;
+      answers?: ReturnType<typeof selectTaggedAnswers>;
       quotaRemaining: number;
       quotaMax: number;
     }
@@ -1334,11 +1554,54 @@ export class StackExchangeService {
             : {}),
         };
 
+        let quota: Quota = topTagsWrapper;
+        let answers: ReturnType<typeof selectTaggedAnswers> | undefined;
+        if (opts.tag !== undefined) {
+          assertQuotaRemaining(topTagsWrapper);
+          const tag = opts.tag;
+          const readAnswers = async (name: string) => {
+            const wrapper = await this.fetchSe<unknown>(
+              this.buildUrl(`/users/${opts.userId}/tags/${encodeURIComponent(name)}/top-answers`, {
+                site,
+                sort: 'votes',
+                order: 'desc',
+                pagesize: 30,
+                // Answer summaries plus title, link and tags. Invalid tags can yield unfiltered rows.
+                filter: '!)tBOBbsy5ub318rjIfuj6*S',
+              }),
+              ctx,
+              attempt,
+            );
+            assertQuotaRemaining(wrapper);
+            quota = wrapper;
+            return parseTaggedAnswers(wrapper.items);
+          };
+          let rows = await readAnswers(tag);
+          let canonicalTag: string | undefined;
+          if (
+            !rows.length ||
+            (rows.some((row) => row.tags?.length) && !rows.some((row) => row.tags?.includes(tag)))
+          ) {
+            const resolved = await this.resolveTag(tag, site, ctx, attempt);
+            quota = resolved;
+            const { name } = resolved;
+            canonicalTag = name;
+            if (
+              name &&
+              name !== tag &&
+              (!rows.length || rows.some((row) => !row.tags?.includes(name)))
+            ) {
+              rows = await readAnswers(name);
+            }
+          }
+          answers = selectTaggedAnswers(rows, tag, canonicalTag);
+        }
         return {
           user,
           ...selection,
-          quotaRemaining: topTagsWrapper.quota_remaining,
-          quotaMax: topTagsWrapper.quota_max,
+          ...(answers && { answers }),
+          quotaRemaining: quota.quota_remaining,
+          quotaMax: quota.quota_max,
         };
       },
       {
@@ -1372,6 +1635,16 @@ export class StackExchangeService {
   }
 
   private async walkSites(ctx: Context, attempt: SeAttempt & { timeoutMs?: number }) {
+    attempt.signal.throwIfAborted();
+    if (this.catalog && Date.now() < this.catalog.expiresAt) {
+      const { sites, quotaRemaining, quotaMax } = this.catalog;
+      return {
+        sites: sites.map((site) => ({ ...site })),
+        quotaRemaining,
+        quotaMax,
+        truncated: false,
+      };
+    }
     // SE API returns site names and audiences HTML-encoded (e.g. "Unix &amp; Linux")
     const normalizeSite = (s: z.infer<typeof sitePageSchema>['items'][number]): NormalizedSite => ({
       name: decodeHtmlEntities(s.name),
@@ -1411,6 +1684,17 @@ export class StackExchangeService {
       sites.push(...wrapper.items.map(normalizeSite));
     }
 
+    attempt.signal.throwIfAborted();
+    // A partial network cannot establish a unique display name. Never pin a
+    // transient empty response or caller-mutable rows for the next hour.
+    if (!wrapper.has_more && sites.length > 0 && sites.every((site) => site.siteType)) {
+      this.catalog = {
+        sites: sites.map((site) => ({ ...site })),
+        expiresAt: Date.now() + SITE_CACHE_TTL_MS,
+        quotaRemaining: wrapper.quota_remaining,
+        quotaMax: wrapper.quota_max,
+      };
+    }
     return {
       sites,
       quotaRemaining: wrapper.quota_remaining,

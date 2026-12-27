@@ -5,10 +5,21 @@
  * @module tests/services/stackexchange/html-normalizer.test
  */
 
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { decodeHtmlEntities, normalizeHtml } from '@/services/stackexchange/html-normalizer.js';
+import {
+  decodeHtmlEntities,
+  normalizeHtml,
+  siteOrigin,
+} from '@/services/stackexchange/html-normalizer.js';
 
 describe('normalizeHtml', () => {
+  it('retains links wrapped around inline code and mixed text', () => {
+    expect(normalizeHtml('<a href="/q/42">Use <code>foo()</code></a>')).toBe(
+      '[Use `foo()`](/q/42)',
+    );
+  });
+
   it('returns empty string for empty input', () => {
     expect(normalizeHtml('')).toBe('');
   });
@@ -179,9 +190,6 @@ describe('normalizeHtml', () => {
     });
 
     it('decodes &lt; and &gt; in plain text (not code)', () => {
-      // In non-code text, &lt; and &gt; should decode to < and > in the output.
-      // stripTags runs before decodeEntities, so &lt; stays as &lt; during
-      // the tag-strip pass and only becomes < at the final decode step.
       expect(normalizeHtml('a &lt; b')).toBe('a < b');
       expect(normalizeHtml('a &gt; b')).toBe('a > b');
     });
@@ -307,7 +315,7 @@ describe('normalizeHtml', () => {
   describe('escaped angle brackets survive every wrapper (#13)', () => {
     it('survives inside a paragraph', () => {
       expect(normalizeHtml('<p>Use the &lt;div&gt; element instead of &lt;span&gt;.</p>')).toBe(
-        'Use the <div> element instead of <span>.',
+        'Use the \\<div> element instead of \\<span>.',
       );
     });
 
@@ -319,13 +327,13 @@ describe('normalizeHtml', () => {
 
     it('survives inside a list item', () => {
       expect(normalizeHtml('<ul><li>Wrap it in &lt;pre&gt; tags</li></ul>')).toBe(
-        '- Wrap it in <pre> tags',
+        '- Wrap it in \\<pre> tags',
       );
     });
 
     it('survives inside a blockquote', () => {
       const html = '<blockquote><p>Declare it as List&lt;String&gt; myList.</p></blockquote>';
-      expect(normalizeHtml(html)).toBe('> Declare it as List<String> myList.');
+      expect(normalizeHtml(html)).toBe('> Declare it as List\\<String> myList.');
     });
 
     it('survives inside inline code', () => {
@@ -406,7 +414,7 @@ describe('normalizeHtml', () => {
     it('indents three levels, mixing ordered and unordered', () => {
       const html =
         '<ul><li>one<ol><li>two<ul><li>three</li></ul></li></ol></li><li>sibling</li></ul>';
-      expect(normalizeHtml(html)).toBe('- one\n  1. two\n    - three\n- sibling');
+      expect(normalizeHtml(html)).toBe('- one\n  1. two\n     - three\n- sibling');
     });
 
     it('nests blockquote levels rather than flattening them', () => {
@@ -499,6 +507,12 @@ describe('normalizeHtml', () => {
   });
 
   describe('malformed and empty inputs', () => {
+    it('retains literal text resembling an internal placeholder', () => {
+      expect(normalizeHtml('MDCODEBLOCK0ENDMDCODEBLOCK <code>x</code>')).toBe(
+        'MDCODEBLOCK0ENDMDCODEBLOCK `x`',
+      );
+    });
+
     it('keeps item text when a list is never closed', () => {
       expect(normalizeHtml('<ul><li>orphan')).toBe('orphan');
     });
@@ -515,4 +529,173 @@ describe('normalizeHtml', () => {
       expect(normalizeHtml('<p><img alt="nothing to link">text</p>')).toBe('text');
     });
   });
+});
+
+describe('code and containers', () => {
+  it.each([
+    ['<blockquote>\nTest\n</blockquote>', '> Test'],
+    ['<ul>\n<li>\n text \n</li>\n<li>\nnext\n</li></ul>', '- text\n- next'],
+    ['<ul><li>a<li>b</ul>', '- a\n- b'],
+    ['<p>this <strong>is </strong>test</p>', 'this **is** test'],
+    [
+      '<table><tr><th>x</th></tr><tr><td>a</td><td>b</td></tr></table>',
+      '| x |  |\n| --- | --- |\n| a | b |',
+    ],
+    ['<pre>\n  a \n  \n</pre>', '```\n\n  a \n  \n```'],
+  ])('preserves content in %s', (html, markdown) => {
+    expect(normalizeHtml(html)).toBe(markdown);
+  });
+
+  it('keeps every line in source order at the actual marker width', () => {
+    const html =
+      '<blockquote><ol start="9"><li>first</li><li>before<ul><li><blockquote><pre class="lang-js"><code>   a\n\n\n```\n</code></pre></blockquote></li></ul>after</li></ol></blockquote>';
+    expect(normalizeHtml(html)).toBe(
+      [
+        '> 9. first',
+        '> 10. before',
+        '>     - > ````js',
+        '>       >    a',
+        '>       > ',
+        '>       > ',
+        '>       > ```',
+        '>       > ````',
+        '>     ',
+        '>     after',
+      ].join('\n'),
+    );
+  });
+
+  it('keeps bare pre rows including indentation and final spaces', () => {
+    expect(normalizeHtml('<pre>  a<br> b  \n\n</pre>')).toBe('```\n  a\n b  \n\n```');
+  });
+
+  it.each([
+    ['<code>`x`</code>', '`` `x` ``'],
+    ['<kbd>``x</kbd>', '``` ``x ```'],
+    ['<code>x`y</code>', '``x`y``'],
+    ['<code> x </code>', '`  x  `'],
+    ['<ol start="0"><li>x</li><li>y</li></ol>', '0. x\n1. y'],
+    ['<ol start="2x"><li>x</li></ol>', '1. x'],
+    ['<li>start</li>', 'start'],
+  ])('converts %s', (html, markdown) => {
+    expect(normalizeHtml(html)).toBe(markdown);
+  });
+});
+
+describe('site-aware prose', () => {
+  it.each([
+    ['<strike>old</strike><del>still</del><s>gone</s>', '~~oldstillgone~~'],
+    ['<strong>a</strong><b>b</b>', '**ab**'],
+    ['<em>a</em><i>b</i>', '_ab_'],
+    ['<kbd>press <a href="/a">here</a></kbd>', 'press [here](/a)'],
+    ['<kbd><kbd>A</kbd>+<strong>B</strong></kbd>', '`A`+**B**'],
+    ['<kbd><img src="/x" alt="key"></kbd>', '![key](/x)'],
+    ['<kbd></kbd>', ''],
+    [
+      '<ul><li>one<ol><li>two<ul><li>three</li></ul>four</li></ol>five</li></ul>',
+      '- one\n  1. two\n     - three\n     \n     four\n  \n  five',
+    ],
+  ])('preserves nested and adjacent markup in %s', (html, markdown) => {
+    expect(normalizeHtml(html)).toBe(markdown);
+  });
+
+  it('keeps pipe destinations outside tables and separates spaced marks', () => {
+    expect(
+      normalizeHtml('<a href="/a|b"><img src="/x|y" alt="key"></a> <s>one</s> <del>two</del>'),
+    ).toBe('[![key](/x|y)](/a|b) ~~one~~ ~~two~~');
+  });
+
+  it('keeps a line break inside a plain key label', () => {
+    expect(normalizeHtml('<kbd>Page<br>Down</kbd>')).toBe('`Page\nDown`');
+  });
+
+  it('keeps comparisons without a closing angle and spaces between table tags out of the markup', () => {
+    expect(normalizeHtml('<p>x&lt;y</p>')).toBe('x<y');
+    expect(
+      normalizeHtml(
+        '<table><tr>\n<th>A</th>\n<th>B</th>\n</tr>\n<tr><td>one</td>\n<td>two</td></tr></table>',
+      ),
+    ).toBe('| A | B |\n| --- | --- |\n| one | two |');
+  });
+
+  it('preserves individual adjacent code spans', () => {
+    expect(normalizeHtml('<kbd>Ctrl</kbd><kbd>C</kbd>')).toBe('`Ctrl` `C`');
+  });
+
+  it.each([
+    ['stackoverflow', 'stackoverflow.com'],
+    ['unix.meta', 'unix.meta.stackexchange.com'],
+    ['meta.stackoverflow', 'meta.stackoverflow.com'],
+    ['ru.meta.stackoverflow', 'ru.meta.stackoverflow.com'],
+    ['meta.mathoverflow.net', 'meta.mathoverflow.net'],
+    ['meta', 'meta.stackexchange.com'],
+    ['arqade.com', 'arqade.com'],
+    ['unix.stackexchange.com', 'unix.stackexchange.com'],
+  ])('derives the public origin for %s', (site, host) => {
+    expect(siteOrigin(site)).toBe(`https://${host}`);
+  });
+
+  it('resolves images and links in nested strikes, keeping absolute targets intact', () => {
+    const html =
+      '<strike><a href="/q/1?a=1&amp;b=2"><img src="img.png" alt="x &gt; y"></a></strike> <a href="//example.org/a">a</a> <a href="http://example.com">b</a>';
+    expect(normalizeHtml(html, 'https://unix.stackexchange.com/q/2')).toBe(
+      '~~[![x > y](https://unix.stackexchange.com/img.png)](https://unix.stackexchange.com/q/1?a=1&b=2)~~ [a](https://example.org/a) [b](http://example.com)',
+    );
+  });
+
+  it('keeps decoded tags visible to a Markdown reader', () => {
+    const markdown = normalizeHtml(
+      '<p>Use &lt;table&gt; &lt;/table&gt; at 4&deg;C &mdash; <code>&lt;table&gt;</code></p>',
+    );
+    const rendered = execFileSync(
+      'bun',
+      ['-e', 'console.write(Bun.markdown.html(await Bun.stdin.text()))'],
+      { input: markdown, encoding: 'utf8' },
+    );
+    expect(rendered).toContain(
+      'Use &lt;table&gt; &lt;/table&gt; at 4°C — <code>&lt;table&gt;</code>',
+    );
+    expect(decodeHtmlEntities('&lt;table&gt; &deg; &amp;deg; &notanentity;')).toBe(
+      '<table> ° &deg; &notanentity;',
+    );
+  });
+});
+
+describe('normalizer CPU growth', () => {
+  it.each([
+    ['references', (n: number) => `&#${'9'.repeat(n)}`],
+    ['inline code', (n: number) => `<code>${'`'.repeat(n)}</code>`],
+    [
+      'cell destinations',
+      (n: number) => `<table><tr><td><a href="/${'|'.repeat(n)}">x</a></td></tr></table>`,
+    ],
+    ['nested keys', (n: number) => `${'<kbd>'.repeat(n / 11)}A${'</kbd>'.repeat(n / 11)}`],
+    ['tags', (n: number) => '<a'.repeat(n / 2) + '>'.repeat(n / 2)],
+    ['literals', (n: number) => '&lt;a'.repeat(n / 5)],
+    ['final line break', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['line breaks', (n: number) => '  \r\n'.repeat(n / 4)],
+  ] as const)(
+    'scales with input for %s',
+    (_, sample) => {
+      function measure(html: string, calls: number) {
+        const start = process.threadCpuUsage();
+        for (let i = 0; i < calls; i++) normalizeHtml(html);
+        const { user, system } = process.threadCpuUsage(start);
+        return (user + system) / calls;
+      }
+      const baseline = sample(5000);
+      for (let size = 10000; size <= 320000; size *= 2) {
+        const large = sample(size);
+        let growth = Infinity;
+        for (let trial = 0; trial < 4; trial++) {
+          const smallUs = measure(baseline, 8);
+          const largeUs = measure(large, 1);
+          expect(largeUs).toBeLessThan(500_000);
+          growth = Math.min(growth, largeUs / Math.max(1, smallUs));
+        }
+        expect(growth).toBeLessThan(256);
+      }
+    },
+    0,
+  );
 });

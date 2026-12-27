@@ -69,6 +69,40 @@ afterEach(() => {
 });
 
 describe('site display names', () => {
+  it('shares the complete catalog with discovery and reports the latest cross-method quota', async () => {
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(ok([ubuntu, meta]))
+      .mockResolvedValueOnce(bad())
+      .mockResolvedValueOnce(
+        Response.json({ items: [], has_more: false, quota_remaining: 77, quota_max: 300 }),
+      );
+    const first = await runToolContract(stackexchangeListSites, {});
+    expect(first.structuredContent).toMatchObject({ totalCount: 1, quotaRemaining: 99 });
+    expect(new URL(String(fetch.mock.calls[0]?.[0])).searchParams.get('pagesize')).toBe('1000');
+    expect((await search('Ask Ubuntu')).structuredContent).toMatchObject({ site: 'askubuntu' });
+    const next = await runToolContract(stackexchangeListSites, { filter: 'meta', offset: 1 });
+    expect(next.structuredContent).toMatchObject({
+      totalCount: 1,
+      totalMatches: 2,
+      quotaRemaining: 77,
+      sites: [{ siteType: 'meta_site' }],
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('reuses display-name discovery for listing until expiry', async () => {
+    vi.useFakeTimers();
+    const requests = network(() => ok([ubuntu]));
+    await search('Ask Ubuntu');
+    const first = await runToolContract(stackexchangeListSites, {});
+    const visible = stackexchangeListSites.output.parse(first.structuredContent);
+    expect(visible.sites[0]?.name).toBe('Ask Ubuntu');
+    expect(requests).toEqual(['Ask Ubuntu', null, 'askubuntu']);
+    vi.advanceTimersByTime(3_600_001);
+    await runToolContract(stackexchangeListSites, {});
+    expect(requests).toEqual(['Ask Ubuntu', null, 'askubuntu', null]);
+  });
   it('keeps the operation name on exhausted search and FAQ retries', async () => {
     vi.useFakeTimers();
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('<html>'));
@@ -170,6 +204,8 @@ describe('site display names', () => {
     const list = runToolContract(stackexchangeListSites, {});
     await vi.advanceTimersByTimeAsync(3000);
     expect((await list).structuredContent).toMatchObject({ totalCount: 1 });
+    // Expire the shared catalog to exercise the independent recovery timeout.
+    vi.advanceTimersByTime(3_600_001);
     const resolved = search('Ask Ubuntu');
     await vi.advanceTimersByTimeAsync(4900);
     expect((await resolved).structuredContent).toMatchObject({ site: 'askubuntu' });
@@ -214,6 +250,7 @@ describe('site display names', () => {
         'askubuntu',
         site,
         'askubuntu',
+        'askubuntu', // Verify the empty first-page FAQ tag on the selected site.
         site,
         'askubuntu',
         'askubuntu',

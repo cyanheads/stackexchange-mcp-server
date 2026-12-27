@@ -327,7 +327,7 @@ describe('StackExchangeService body normalization', () => {
     );
 
     expect(thread.title).toBe('Why use a <div>?');
-    expect(thread.bodyMarkdown).toContain('Use the <div> element.');
+    expect(thread.bodyMarkdown).toContain('Use the \\<div> element.');
     expect(thread.bodyMarkdown).toContain('- outer\n  - inner');
     expect(thread.answers[0]?.bodyMarkdown).toBe(
       '| Method | Time |\n| --- | --- |\n| sorted | 1.93s |',
@@ -1210,6 +1210,31 @@ describe('StackExchangeService.getThread comment fetching', () => {
 });
 
 describe('StackExchangeService.getSites pagination', () => {
+  it('protects cached rows from callers on the first walk and subsequent reads', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      Response.json({
+        items: [
+          {
+            name: 'Stack Overflow',
+            site_type: 'main_site',
+            api_site_parameter: 'stackoverflow',
+            site_url: 'https://stackoverflow.com',
+          },
+        ],
+        has_more: false,
+        quota_remaining: 25,
+        quota_max: 300,
+      }),
+    );
+    const service = makeService();
+    for (let pass = 0; pass < 3; pass++) {
+      const { sites } = await service.getSites(createMockContext());
+      expect(sites[0]?.name).toBe('Stack Overflow');
+      if (sites[0]) sites[0].name = 'mutated';
+      sites.length = 0;
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
   /**
    * Mirrors MAX_SITE_PAGES in stackexchange-service.ts — the walk's hard stop.
    * Raising the service ceiling without updating this fails the boundary tests
@@ -1783,7 +1808,7 @@ describe('StackExchangeService.searchQuestions custom filter', () => {
    * The filter string pinned in stackexchange-service.ts. Asserted as a literal
    * so swapping it without re-minting against /filters/create fails loudly.
    */
-  const PINNED_SEARCH_FILTER = '!m9aa)9(5GUKgWVuYNp2gts';
+  const PINNED_SEARCH_FILTER = '!4_YYhc6yhQ5gBQb9izyNDrwPRNfT*oyzG';
 
   const emptySearch = { items: [], has_more: false, quota_remaining: 100, quota_max: 300 };
 
@@ -1800,7 +1825,7 @@ describe('StackExchangeService.searchQuestions custom filter', () => {
     expect(url.searchParams.get('filter')).toBe(PINNED_SEARCH_FILTER);
   });
 
-  it('leaves /tags/{tag}/faq on the SE default filter', async () => {
+  it('extends the FAQ default filter with total', async () => {
     // getTagFaq maps through the same normalizeQuestion but must not inherit a
     // `base=none` filter minted for the search route.
     const spy = vi
@@ -1809,7 +1834,9 @@ describe('StackExchangeService.searchQuestions custom filter', () => {
 
     await makeService().getTagFaq({ tag: 'python', site: 'stackoverflow' }, createMockContext());
 
-    expect(new URL(String(spy.mock.calls[0]![0])).searchParams.get('filter')).toBeNull();
+    expect(new URL(String(spy.mock.calls[0]![0])).searchParams.get('filter')).toBe(
+      '!SyjNqbwGU2NWZ210M0',
+    );
   });
 });
 
@@ -2146,13 +2173,161 @@ describe('StackExchangeService excerpt derivation', () => {
 // #18 — paging
 // ---------------------------------------------------------------------------
 
+describe('First-page tag checks', () => {
+  const page = (items: object[], quota_remaining = 98) => ({
+    items,
+    quota_remaining,
+    quota_max: 300,
+    has_more: false,
+  });
+  it('never drops an unknown tag when a batch includes a synonym', async () => {
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(page([])))
+      .mockResolvedValueOnce(jsonResponse(page([{ name: 'javascript' }])))
+      .mockResolvedValueOnce(jsonResponse(page([{ name: 'javascript' }])))
+      .mockResolvedValueOnce(jsonResponse(page([], 95)));
+    const result = await makeService().searchQuestions(
+      { site: 'stackoverflow', query: '', tags: ['js', 'zzfake'] },
+      createMockContext(),
+    );
+    expect(result).toMatchObject({
+      questions: [],
+      quotaRemaining: 95,
+      tagNotice: expect.stringContaining('zzfake'),
+    });
+    expect(spy).toHaveBeenCalledTimes(4);
+  });
+
+  it('discloses partial tag information without guessing an unknown tag', async () => {
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(page([])))
+      .mockResolvedValueOnce(jsonResponse({ ...page([], 93), has_more: true }));
+    const result = await makeService().getTagFaq(
+      { site: 'stackoverflow', tag: 'c#' },
+      createMockContext(),
+    );
+    expect(String(spy.mock.calls[1]?.[0])).toContain('/tags/c%23/info');
+    expect(result.tagNotice).toContain('Could not verify');
+    expect(result.tagNotice).not.toContain('Unknown');
+    expect(result.quotaRemaining).toBe(93);
+  });
+
+  it.each([403, 404, 422, 500])(
+    'keeps a valid page on HTTP %i from the tag service',
+    async (status) => {
+      vi.useFakeTimers();
+      try {
+        const fetch = vi
+          .spyOn(globalThis, 'fetch')
+          .mockImplementation(async () => new Response('', { status }))
+          .mockResolvedValueOnce(jsonResponse(page([])));
+        const result = makeService().searchQuestions(
+          { site: 'stackoverflow', query: '', tags: ['js'] },
+          createMockContext(),
+        );
+        const check = expect(result).resolves.toMatchObject({
+          questions: [],
+          quotaRemaining: 98,
+          tagNotice: expect.stringContaining('Could not verify'),
+        });
+        await Promise.all([vi.advanceTimersByTimeAsync(50_000), check]);
+        expect(fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    ['null envelope', null, 90],
+    ['partial individual lookup', { ...page([], 81), has_more: true }, 81],
+    ['missing quota maximum', { items: [], quota_remaining: 80, has_more: false }, 90],
+    ['exhausted lookup', page([], 0), 0],
+  ] as const)('uses the latest complete quota pair after %s', async (_, last, remaining) => {
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected request'))
+      .mockResolvedValueOnce(jsonResponse(page([])))
+      .mockResolvedValueOnce(jsonResponse(page([{ name: 'javascript' }, { name: 'reactjs' }], 90)))
+      .mockResolvedValueOnce(jsonResponse(last));
+    const result = await makeService().searchQuestions(
+      { site: 'stackoverflow', query: '', tags: ['js', 'reactjs'] },
+      createMockContext(),
+    );
+    expect(result).toMatchObject({
+      quotaRemaining: remaining,
+      quotaMax: 300,
+      questions: [],
+      tagNotice: expect.stringContaining('Could not verify'),
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['spent quota', page([], 0), 0],
+    ['a missing row', { ...page([], 74), items: [null] }, 74],
+    ['missing items', { quota_remaining: 71, quota_max: 300, has_more: false }, 71],
+    ['missing has_more', { items: [], quota_remaining: 70, quota_max: 300 }, 70],
+    ['missing quota', { items: [], has_more: false }, 94],
+  ] as const)(
+    'preserves the original total and tag on a canonical page with %s',
+    async (_, last, remaining) => {
+      vi.spyOn(globalThis, 'fetch')
+        .mockRejectedValue(new Error('Unexpected request'))
+        .mockResolvedValueOnce(jsonResponse({ ...page([]), total: 0 }))
+        .mockResolvedValueOnce(jsonResponse(page([{ name: 'javascript' }], 94)))
+        .mockResolvedValueOnce(jsonResponse(last));
+      const result = await makeService().getTagFaq(
+        { site: 'stackoverflow', tag: 'js' },
+        createMockContext(),
+      );
+      expect(result).toMatchObject({
+        questions: [],
+        totalMatches: 0,
+        quotaRemaining: remaining,
+        tagNotice: expect.stringContaining('Could not verify'),
+      });
+      expect(result.appliedTags).toBeUndefined();
+    },
+  );
+
+  it('does not resolve exact tags individually after a complete batch', async () => {
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse(page([])))
+      .mockResolvedValueOnce(jsonResponse(page([{ name: 'c#' }, { name: 'c++' }], 97)));
+    const result = await makeService().searchQuestions(
+      { site: 'stackoverflow', query: '', tags: ['c++', 'c#'] },
+      createMockContext(),
+    );
+    expect(result.tagNotice).toBeUndefined();
+    expect(result.quotaRemaining).toBe(97);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('StackExchangeService paging', () => {
   const emptyWrapper = { items: [], has_more: false, quota_remaining: 100, quota_max: 300 };
 
   const captureUrl = async (run: (svc: StackExchangeService) => Promise<unknown>): Promise<URL> => {
-    const spy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementation(async () => jsonResponse(emptyWrapper));
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      jsonResponse({
+        ...emptyWrapper,
+        items: [
+          {
+            question_id: 1,
+            title: 'Q',
+            score: 1,
+            link: 'https://stackoverflow.com/q/1',
+            tags: ['python'],
+            is_answered: false,
+            answer_count: 0,
+          },
+        ],
+      }),
+    );
     await run(makeService());
     expect(spy).toHaveBeenCalledTimes(1);
     return new URL(String(spy.mock.calls[0]![0]));

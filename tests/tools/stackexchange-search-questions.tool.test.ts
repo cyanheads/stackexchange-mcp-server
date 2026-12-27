@@ -77,7 +77,7 @@ describe('stackexchangeSearchQuestions handler', () => {
     const result = await stackexchangeSearchQuestions.handler(input, ctx);
     expect(result.questions).toHaveLength(1);
     expect(result.questions[0]!.questionId).toBe(11227809);
-    expect(result.attribution).toContain('CC BY-SA');
+    expect(result.attribution).toContain('credit the contributors');
   });
 
   it('applies default site=stackoverflow and sort=relevance', async () => {
@@ -170,7 +170,7 @@ describe('stackexchangeSearchQuestions handler', () => {
 // format() tests
 // ---------------------------------------------------------------------------
 const ATTRIBUTION =
-  'Stack Exchange Network — content licensed under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)';
+  'Stack Exchange Network — credit the contributors and follow the license shown on each post.';
 
 describe('stackexchangeSearchQuestions format', () => {
   it('renders "No questions found" for empty result', () => {
@@ -181,6 +181,7 @@ describe('stackexchangeSearchQuestions format', () => {
     });
     expect(blocks[0]!.type).toBe('text');
     expect((blocks[0] as { text: string }).text).toContain('No questions found');
+    expect((blocks[0] as { text: string }).text).toContain(ATTRIBUTION);
   });
 
   it('renders question ID and title in output', () => {
@@ -201,11 +202,11 @@ describe('stackexchangeSearchQuestions format', () => {
     expect(text).toContain('https://stackoverflow.com/questions/11227809');
   });
 
-  it('renders CC BY-SA attribution footer', () => {
+  it('renders per-post attribution footer', () => {
     const output = { questions: [makeQuestion()], page: 1, attribution: ATTRIBUTION };
     const blocks = stackexchangeSearchQuestions.format!(output);
     const text = (blocks[0] as { text: string }).text;
-    expect(text).toContain('CC BY-SA');
+    expect(text).toContain('credit the contributors');
     expect(text).toContain('Stack Exchange Network');
   });
 
@@ -257,6 +258,25 @@ describe('stackexchangeSearchQuestions truncation enrichment', () => {
     await stackexchangeSearchQuestions.handler(input, ctx);
     expect(truncatedSpy).not.toHaveBeenCalled();
   });
+
+  it.each([0, 1])(
+    'guides continuation on a short page of %i rows without claiming truncation',
+    async (count) => {
+      mockService(makeSearchResult(count ? [makeQuestion()] : [], true));
+      const result = await runToolContract(stackexchangeSearchQuestions, {
+        query: 'q',
+        page: 2,
+        pageSize: 5,
+      });
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining('page 3') });
+      expect(result.structuredContent).not.toHaveProperty('truncated');
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('');
+      expect(text).toContain('page 3');
+      expect(text).not.toContain('past the end');
+    },
+  );
 
   it('omits truncated when fewer results than the page cap are returned', async () => {
     mockService(makeSearchResult([makeQuestion()], true));
@@ -410,7 +430,7 @@ describe('stackexchangeSearchQuestions paging', () => {
     const guidance = truncatedSpy.mock.calls[0]![0].guidance;
     expect(guidance).toBeDefined();
     // Pre-fix the framework default fired: "Raise the cap or narrow with filters"
-    // — advice that dead-ends at pageSize 30.
+    // — advice that dead-ends at pageSize 100.
     expect(guidance).not.toContain('Raise the cap');
     expect(guidance).toContain('page 3');
   });
@@ -509,6 +529,32 @@ describe('stackexchangeSearchQuestions applied sort', () => {
     return new URL(String(fetchSpy.mock.calls[0]![0]));
   };
 
+  it.each([1, 30, 31, 100, 101])(
+    'pages with the applied size for pageSize %i',
+    async (pageSize) => {
+      const size = pageSize === 101 ? 100 : pageSize;
+      respondWith(
+        Array.from({ length: size }, (_, i) => i + 1),
+        true,
+      );
+      const result = await runToolContract(stackexchangeSearchQuestions, {
+        query: '',
+        site: 'https://unix.stackexchange.com/questions',
+        pageSize,
+        page: 2,
+      });
+      const params = requestUrl().searchParams;
+      expect(params.get('pagesize')).toBe(String(size));
+      expect(params.get('site')).toBe('unix.stackexchange.com');
+      expect(structured(result)).toMatchObject({ cap: size, shown: size, page: 2 });
+      for (const notice of [structured(result).notice, renderedContent(result)]) {
+        expect(notice).toMatch(/No query or tag filter.*page 3/);
+        if (pageSize === 101) expect(notice).toMatch(/pageSize.*101.*100/);
+        else expect(notice).not.toContain('Reduced pageSize');
+      }
+    },
+  );
+
   /** content[] text rendered through a CommonMark parser, so assertions read the rendered result, not escapes. */
   const renderedContent = (result: Awaited<ReturnType<typeof runToolContract>>): string =>
     execFileSync('bun', ['-e', 'console.write(Bun.markdown.html(await Bun.stdin.text()))'], {
@@ -549,6 +595,139 @@ describe('stackexchangeSearchQuestions applied sort', () => {
   afterEach(() => {
     service.dispose();
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['relevance', 'activity', undefined, 'activity'],
+    ['votes', 'votes', undefined, 'votes'],
+    ['newest', 'creation', undefined, 'newest'],
+    ['activity', 'activity', undefined, 'activity'],
+    ['activity', 'votes', 0, 'votes'],
+  ] as const)(
+    'requests unanswered by %s as %s with min %s',
+    async (sort, upstream, min, appliedSort) => {
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({
+          items: [],
+          has_more: false,
+          quota_remaining: 42,
+          quota_max: 300,
+          total: 12,
+        }),
+      );
+      const result = await runToolContract(stackexchangeSearchQuestions, {
+        query: '  ',
+        tags: ['rust-tokio'],
+        acceptedOnly: false,
+        unansweredOnly: true,
+        sort,
+        page: 3,
+        ...(min !== undefined && { minScore: min }),
+      });
+      const url = requestUrl();
+      expect(url.pathname).toBe('/2.3/questions/unanswered');
+      expect(url.searchParams.get('sort')).toBe(upstream);
+      expect(url.searchParams.get('tagged')).toBe('rust-tokio');
+      expect(url.searchParams.get('min')).toBe(min === undefined ? null : '0');
+      expect(url.searchParams.has('q') || url.searchParams.has('accepted')).toBe(false);
+      const sc = structured(result);
+      expect(sc).toMatchObject({
+        totalMatches: 12,
+        appliedSort,
+        notice: expect.stringContaining('past the end'),
+      });
+      const html = renderedContent(result);
+      expect(html).toContain('Total matches:</strong> 12');
+      if (sort === appliedSort) expect(sc.sortOverrideReason).toBeUndefined();
+      else {
+        expect(sc.sortOverrideReason).toContain(min === 0 ? 'minScore' : 'relevance');
+        expect(html).toContain(min === 0 ? 'minScore' : 'relevance');
+      }
+    },
+  );
+
+  it('warns only on unquoted, standalone terms while retaining empty guidance', async () => {
+    respondWith([]);
+    const query =
+      'closed:maybe hasaccepted:bad user:a views:high answers:xyz lastactive:junk isanswered:no "is:no" error:score:nil';
+    const result = await runToolContract(stackexchangeSearchQuestions, { query });
+    const notice = String(structured(result).notice);
+    expect(notice.split('No questions')[0]).toMatch(
+      /closed:maybe.*hasaccepted:bad.*user:a.*views:high.*answers:xyz.*lastactive:junk.*isanswered:no/,
+    );
+    expect(notice.split('No questions')[0]).not.toMatch(/is:no|score:nil/);
+    expect(notice).toContain('No questions');
+  });
+
+  it('keeps valid operators, quotations and Unicode in q without extra tag requests', async () => {
+    const query =
+      '配列 C++ [.net] "x score:abc" xscore:bad score:-1 score:..0 views:500-1000 answers:1..2 created:3m.. created:2024-01 lastactive:1y closed:false hasaccepted:0 user:me';
+    respondWith([7]);
+    const result = await runToolContract(stackexchangeSearchQuestions, { query, tags: ['java'] });
+    expect(requestUrl().searchParams.get('q')).toBe(query);
+    expect(structured(result).notice).toBeUndefined();
+  });
+
+  it('reports ignored terms beside paging on both surfaces', async () => {
+    respondWith([7], true);
+    const query = 'rolling created:garbage score:abc is:answer';
+    const result = await runToolContract(stackexchangeSearchQuestions, { query, pageSize: 1 });
+    expect(requestUrl().searchParams.get('q')).toBe(query);
+    for (const notice of [structured(result).notice, renderedContent(result)])
+      expect(notice).toMatch(/created:garbage.*score:abc.*is:answer.*page 2/);
+  });
+
+  it.each([
+    [{ query: '<=>' }, 'invalid_query'],
+    [{ query: 'x', unansweredOnly: true }, 'conflicting_filters'],
+    [{ query: '', acceptedOnly: true, unansweredOnly: true }, 'conflicting_filters'],
+  ] as const)('rejects %j with recovery before fetch', async (input, reason) => {
+    respondWith([1]);
+    const result = await runToolContract(stackexchangeSearchQuestions, input);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason, recovery: { hint: expect.any(String) } } },
+    });
+    expect(renderedContent(result)).toContain(reason);
+    expect(renderedContent(result)).toContain('Recovery:');
+  });
+
+  it('resolves ambiguous aliases individually and keeps the final quota, total and page notice', async () => {
+    for (const [items, quota] of [
+      [[], 90],
+      [[{ name: 'javascript' }, { name: 'reactjs' }], 89],
+      [[{ name: 'javascript' }], 88],
+      [[seQuestion(7)], 87],
+    ] as const)
+      fetchSpy.mockResolvedValueOnce(
+        Response.json({
+          items,
+          quota_remaining: quota,
+          quota_max: 300,
+          has_more: quota === 87,
+          total: quota === 87 ? 124 : 0,
+        }),
+      );
+    const result = await runToolContract(stackexchangeSearchQuestions, {
+      query: 'hydration error',
+      tags: ['js', 'reactjs'],
+      pageSize: 1,
+    });
+    expect(structured(result)).toMatchObject({
+      totalMatches: 124,
+      quotaRemaining: 87,
+      truncated: true,
+    });
+    const urls = fetchSpy.mock.calls.map(([u]) => new URL(String(u)));
+    expect(urls.map((u) => u.pathname)).toEqual([
+      '/2.3/search/advanced',
+      '/2.3/tags/js;reactjs/info',
+      '/2.3/tags/js/info',
+      '/2.3/search/advanced',
+    ]);
+    expect(urls[3]?.searchParams.get('tagged')).toBe('javascript;reactjs');
+    for (const notice of [structured(result).notice, renderedContent(result)])
+      expect(notice).toMatch(/js.*javascript.*124.*page 2/);
   });
 
   describe('characterization — existing request and output, unchanged by #27', () => {
@@ -692,6 +871,8 @@ describe('stackexchangeSearchQuestions applied sort', () => {
       expect(sc).not.toHaveProperty('sortOverrideReason');
       expect(sc.questions.map((q) => q.questionId)).toEqual(ids);
       const html = renderedContent(result);
+      expect(result.structuredContent).toMatchObject({ attribution: ATTRIBUTION });
+      expect(html).toContain(ATTRIBUTION);
       expect(html).toContain('<strong>Sort:</strong> <code>relevance</code>');
       // The only block quote is the page's own notice, when it has one.
       expect(blockquotes(html)).toEqual(sc.notice === undefined ? [] : [sc.notice]);

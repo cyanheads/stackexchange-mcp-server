@@ -74,6 +74,159 @@ describe.each([
 });
 
 describe('question closure on the wire', () => {
+  it.each([
+    ['search', () => runToolContract(stackexchangeSearchQuestions, { query: 'moved' })],
+    ['FAQ', () => runToolContract(stackexchangeGetTagFaq, { tag: 'migration' })],
+    ['thread', () => runToolContract(stackexchangeGetThread, { questionIdOrUrl: '3975376' })],
+  ] as const)(
+    'reports licenses and migration destinations on both %s surfaces',
+    async (surface, call) => {
+      const fetch = serveQuestion({
+        content_license: 'CC BY-SA 3.0',
+        migrated_to: {
+          question_id: 1942409,
+          on_date: 1679868108,
+          other_site: { api_site_parameter: 'superuser', site_url: 'https://superuser.com' },
+        },
+      });
+      const result = await call();
+      const expected = {
+        contentLicense: 'CC BY-SA 3.0',
+        migratedTo: {
+          questionId: 1942409,
+          site: 'superuser',
+          date: '2023-03-26T22:01:48.000Z',
+          link: 'https://superuser.com/q/1942409',
+        },
+      };
+      expect(result.structuredContent).toMatchObject(
+        surface === 'thread' ? expected : { questions: [expected] },
+      );
+      expect(result.structuredContent).toHaveProperty(
+        'attribution',
+        expect.stringContaining('contributors'),
+      );
+      if (surface === 'thread')
+        expect(result.structuredContent).toHaveProperty(
+          'notice',
+          expect.stringMatching(/superuser.*1942409/),
+        );
+      const text = JSON.stringify(result.content);
+      for (const field of [
+        'CC BY-SA 3.0',
+        '2023-03-26T22:01:48.000Z',
+        'https://superuser.com/q/1942409',
+        'contributors',
+      ])
+        expect(text).toContain(field);
+      expect(text).not.toContain('CC BY-SA 4.0');
+      expect(fetch).toHaveBeenCalledTimes(surface === 'thread' ? 2 : 1);
+    },
+  );
+
+  it.each([70974264, '70974264', ' 0070974264 '])(
+    'resolves a bare answer %s once and preserves metadata on its thread',
+    async (questionIdOrUrl) => {
+      const answer = {
+        answer_id: 70974264,
+        question_id: 70968749,
+        score: 2,
+        is_accepted: true,
+        body: '<p>Answer</p>',
+        content_license: 'CC BY-SA 2.5',
+        community_owned_date: 1679868108,
+      };
+      const comment = {
+        comment_id: 230,
+        owner: { user_id: 17 },
+        content_license: 'CC BY-SA 4.0',
+        score: 1,
+        body: 'Hi',
+      };
+      const replies = [
+        [],
+        [answer],
+        [
+          {
+            ...question,
+            question_id: 70968749,
+            accepted_answer_id: 70974264,
+            answer_count: 1,
+            last_edit_date: 1679868108,
+            locked_date: 1679868109,
+          },
+        ],
+        [],
+        [{ ...comment, post_id: 70968749 }],
+        [{ ...comment, post_id: 70974264 }],
+      ];
+      const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+        Response.json({
+          items: replies.shift(),
+          quota_remaining: 52,
+          quota_max: 300,
+          has_more: false,
+        }),
+      );
+      const result = await runToolContract(stackexchangeGetThread, {
+        questionIdOrUrl,
+        includeComments: true,
+      });
+      expect(fetch.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        '/2.3/questions/70974264',
+        '/2.3/answers/70974264',
+        '/2.3/questions/70968749',
+        '/2.3/questions/70968749/answers',
+        '/2.3/questions/70968749/comments',
+        '/2.3/answers/70974264/comments',
+      ]);
+      const comments = [{ authorUserId: 17, contentLicense: 'CC BY-SA 4.0' }];
+      expect(result.structuredContent).toMatchObject({
+        questionId: 70968749,
+        notice: expect.stringMatching(/70974264.*70968749/),
+        lastEditDate: '2023-03-26T22:01:48.000Z',
+        lockedDate: '2023-03-26T22:01:49.000Z',
+        comments,
+        answers: [
+          {
+            answerId: 70974264,
+            comments,
+            contentLicense: 'CC BY-SA 2.5',
+            communityOwnedDate: '2023-03-26T22:01:48.000Z',
+          },
+        ],
+      });
+      expect(result.structuredContent).not.toHaveProperty('contentLicense');
+      expect(result.structuredContent).not.toHaveProperty('migratedTo');
+      const text = JSON.stringify(result.content);
+      for (const field of [
+        '70974264',
+        '70968749',
+        'user_id: 17',
+        'CC BY-SA 4.0',
+        'CC BY-SA 2.5',
+        '2023-03-26T22:01:49.000Z',
+        '2023-03-26T22:01:48.000Z',
+      ])
+        expect(text).toContain(field);
+    },
+  );
+
+  it.each([
+    ['123', 2],
+    ['/q/123', 1],
+    ['/questions/123/title', 1],
+  ])('limits answer recovery on %s to bare IDs', async (questionIdOrUrl, count) => {
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () =>
+        Response.json({ items: [], quota_remaining: 52, quota_max: 300, has_more: false }),
+      );
+    const result = await runToolContract(stackexchangeGetThread, { questionIdOrUrl });
+    expect(fetch).toHaveBeenCalledTimes(count);
+    expect(result.structuredContent).toHaveProperty('error.data.reason', 'question_not_found');
+    expect(JSON.stringify(result.content)).toContain('answer ID');
+  });
   it('keeps the body and omits closure fields on an open thread', async () => {
     const fetch = serveQuestion({});
     const result = await runToolContract(stackexchangeGetThread, { questionIdOrUrl: '3975376' });

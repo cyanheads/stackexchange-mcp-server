@@ -20,13 +20,17 @@ const revision = z.object({
     })
     .optional(),
   title: z.string().optional(),
+  last_title: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+  last_tags: z.array(z.string()).optional(),
+  is_rollback: z.boolean().optional(),
   comment: z.string().optional(),
   body: z.string().optional(),
   content_license: z.string().optional(),
 });
 
 /** Leave absent editor and content fields unknown, even on numbered edits. */
-export function parsePostRevision(value: unknown, includeBodies: boolean) {
+export function parsePostRevision(value: unknown, includeBodies: boolean, siteUrl: string) {
   const parsed = revision.safeParse(value);
   if (!parsed.success) {
     throw serviceUnavailable(
@@ -50,8 +54,13 @@ export function parsePostRevision(value: unknown, includeBodies: boolean) {
     }),
     ...(row.user?.link !== undefined && { editorLink: row.user.link }),
     ...(row.title !== undefined && { title: decodeHtmlEntities(row.title) }),
-    ...(row.comment !== undefined && { comment: normalizeHtml(row.comment) }),
-    ...(includeBodies && row.body !== undefined && { bodyMarkdown: normalizeHtml(row.body) }),
+    ...(row.last_title !== undefined && { previousTitle: decodeHtmlEntities(row.last_title) }),
+    ...(row.tags !== undefined && { tags: row.tags }),
+    ...(row.last_tags !== undefined && { previousTags: row.last_tags }),
+    ...(row.is_rollback && { isRollback: true as const }),
+    ...(row.comment !== undefined && { comment: normalizeHtml(row.comment, siteUrl) }),
+    ...(includeBodies &&
+      row.body !== undefined && { bodyMarkdown: normalizeHtml(row.body, siteUrl) }),
     ...(row.content_license !== undefined && { contentLicense: row.content_license }),
   };
 }

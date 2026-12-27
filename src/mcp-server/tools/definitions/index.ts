@@ -3,6 +3,8 @@
  * @module mcp-server/tools/definitions/index
  */
 
+import { stackexchangeFindUsers } from './stackexchange-find-users.tool.js';
+import { stackexchangeGetAnswers } from './stackexchange-get-answers.tool.js';
 import { stackexchangeGetPostRevisions } from './stackexchange-get-post-revisions.tool.js';
 import { stackexchangeGetTagFaq } from './stackexchange-get-tag-faq.tool.js';
 import { stackexchangeGetThread } from './stackexchange-get-thread.tool.js';
@@ -19,4 +21,6 @@ export const allToolDefinitions = [
   stackexchangeGetThread,
   stackexchangeGetPostRevisions,
   stackexchangeGetTopAnswerers,
+  stackexchangeGetAnswers,
+  stackexchangeFindUsers,
 ];

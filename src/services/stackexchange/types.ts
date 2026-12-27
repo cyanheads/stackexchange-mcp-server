@@ -12,6 +12,7 @@ export interface SeWrapper<T> {
   items: T[];
   quota_max: number;
   quota_remaining: number;
+  total?: number;
 }
 
 /** SE API error envelope — SE answers every method error with HTTP 400. */
@@ -21,8 +22,16 @@ export interface SeError {
   error_name: string;
 }
 
+/** A missing edit, lock, ownership or license field establishes no history. */
+interface SePostMetadata {
+  community_owned_date?: number;
+  content_license?: string;
+  last_edit_date?: number;
+  locked_date?: number;
+}
+
 /** A Stack Exchange question (raw upstream). */
-export interface SeQuestion {
+export interface SeQuestion extends SePostMetadata {
   accepted_answer_id?: number;
   answer_count: number;
   /** Present only when filter=withbody is used. */
@@ -48,6 +57,11 @@ export interface SeQuestion {
   is_answered: boolean;
   last_activity_date?: number;
   link: string;
+  migrated_to?: {
+    on_date?: number;
+    question_id?: number;
+    other_site?: { api_site_parameter?: string; site_url?: string };
+  };
   owner?: SeShallowUser;
   question_id: number;
   score: number;
@@ -57,7 +71,7 @@ export interface SeQuestion {
 }
 
 /** A Stack Exchange answer (raw upstream). */
-export interface SeAnswer {
+export interface SeAnswer extends SePostMetadata {
   answer_id: number;
   /** Present only when filter=withbody is used. */
   body?: string;
@@ -83,6 +97,7 @@ export interface SeComment {
   /** Present only when filter=withbody is used. */
   body?: string;
   comment_id: number;
+  content_license?: string;
   creation_date?: number;
   owner?: SeShallowUser;
   /** The question or answer this comment hangs off — the only grouping key. */

@@ -21,6 +21,8 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stackexchangeFindUsers } from '@/mcp-server/tools/definitions/stackexchange-find-users.tool.js';
+import { stackexchangeGetAnswers } from '@/mcp-server/tools/definitions/stackexchange-get-answers.tool.js';
 import { stackexchangeGetPostRevisions } from '@/mcp-server/tools/definitions/stackexchange-get-post-revisions.tool.js';
 import { stackexchangeGetTagFaq } from '@/mcp-server/tools/definitions/stackexchange-get-tag-faq.tool.js';
 import { stackexchangeGetThread } from '@/mcp-server/tools/definitions/stackexchange-get-thread.tool.js';
@@ -160,7 +162,7 @@ const primaryLookups = [
     label: 'question',
     definition: stackexchangeGetThread,
     reason: 'question_not_found',
-    call: () => runToolContract(stackexchangeGetThread, { questionIdOrUrl: '1' }),
+    call: () => runToolContract(stackexchangeGetThread, { questionIdOrUrl: '/q/1' }),
   },
   {
     label: 'user',
@@ -185,6 +187,19 @@ describe('multi-read quota precedence', () => {
 });
 
 describe('multi-read lookup results', () => {
+  it('propagates an answer lookup failure after a bare ID misses the question lookup', async () => {
+    const fetch = mockFetch(() => seBadParameter('ids'));
+    fetch.mockImplementationOnce(async () => seOk({ items: [] }));
+    const result = await runToolContract(stackexchangeGetThread, { questionIdOrUrl: '1' });
+    expect(wireError(result).data?.reason).toBe('invalid_id_or_url');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it('does not spend quota checking a bare answer after the final allowance was used', async () => {
+    const fetch = mockFetch(() => seOk({ items: [], quota_remaining: 0 }));
+    const result = await runToolContract(stackexchangeGetThread, { questionIdOrUrl: '1' });
+    expect(wireError(result).data?.reason).toBe('quota_exceeded');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
   it.each(primaryLookups)(
     'reports a missing $label before a sibling request can mask it',
     async ({ call, definition, reason }) => {
@@ -221,6 +236,61 @@ describe('multi-read lookup results', () => {
     });
     expect(allWireText(result)).toContain('**Quota Remaining:** 0');
     expect(allWireText(result)).toContain('**Quota Max:** 301');
+  });
+});
+
+describe.each([
+  {
+    name: 'search',
+    call: () => runToolContract(stackexchangeSearchQuestions, { query: 'hydration', tags: ['js'] }),
+    page: { questions: [], totalMatches: 0 },
+  },
+  {
+    name: 'unanswered',
+    call: () =>
+      runToolContract(stackexchangeSearchQuestions, {
+        query: '',
+        unansweredOnly: true,
+        tags: ['js'],
+      }),
+    page: { questions: [], totalMatches: 0 },
+  },
+  {
+    name: 'FAQ',
+    call: () => runToolContract(stackexchangeGetTagFaq, { tag: 'js' }),
+    page: { questions: [], tag: 'js', totalMatches: 0 },
+  },
+  {
+    name: 'ranking',
+    call: () => runToolContract(stackexchangeGetTopAnswerers, { tag: 'js' }),
+    page: { answerers: [], tag: 'js' },
+  },
+])('$name tag diagnostics', ({ call, page }) => {
+  it('keeps primary failures visible and skips diagnostics', async () => {
+    const fetch = mockFetch(() => seOk({ items: [], quota_remaining: 0 }));
+    expect(wireError(await call()).data?.reason).toBe('quota_exceeded');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it.each(['lookup', 'retry'])('keeps the original page when the %s fails', async (stage) => {
+    const fetch = mockFetch(() => new Response('', { status: 404 })).mockResolvedValueOnce(
+      seOk({ items: [], total: 0 }),
+    );
+    if (stage === 'retry')
+      fetch.mockResolvedValueOnce(seOk({ items: [{ name: 'javascript' }], quota_remaining: 99 }));
+    const result = await call();
+    const remaining = stage === 'retry' ? 99 : 100;
+    expect(result.structuredContent).toMatchObject({
+      ...page,
+      page: 1,
+      quotaRemaining: remaining,
+      notice: expect.stringContaining('Could not verify'),
+    });
+    const text = allWireText(result);
+    expect(text).toContain('Could not verify');
+    expect(text).toContain('original names only');
+    expect(text).not.toMatch(/Unknown tags|Used canonical tags|No questions matched/);
+    expect(text).toContain(`**Quota Remaining:** ${remaining}`);
+    expect(fetch).toHaveBeenCalledTimes(stage === 'retry' ? 3 : 2);
   });
 });
 
@@ -271,6 +341,26 @@ describe('discovery compatibility', () => {
 });
 
 describe('discovery fixes on both wire surfaces', () => {
+  it.each([
+    ['invalid_query', { query: '<=>' }],
+    ['conflicting_filters', { query: 'test', unansweredOnly: true }],
+    ['conflicting_filters', { query: '', unansweredOnly: true, acceptedOnly: true }],
+  ] as const)('returns %s before dispatch', async (reason, input) => {
+    const fetch = vi.spyOn(globalThis, 'fetch');
+    const result = await runToolContract(stackexchangeSearchQuestions, input);
+    expect(wireError(result).data?.reason).toBe(reason);
+    expectRecoveryParity(result, stackexchangeSearchQuestions, reason);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it('reports invalid_filter before reading the catalog', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch');
+    const result = await runToolContract(stackexchangeListSites, { filter: '🔎?!' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_filter' } },
+    });
+    expectRecoveryParity(result, stackexchangeListSites, 'invalid_filter');
+    expect(fetch).not.toHaveBeenCalled();
+  });
   it.each([false, true])('reads the answer-ranked tags (empty: %s)', async (empty) => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const path = new URL(String(input)).pathname;
@@ -1660,6 +1750,16 @@ const hangUntilAborted = async (_input: unknown, init?: RequestInit): Promise<Re
 
 /** One minimal valid call per tool, each reaching Stack Exchange first thing. */
 const TOOL_CALLS: ReadonlyArray<readonly [string, Contracted, () => Promise<ToolResult>]> = [
+  [
+    'stackexchange_get_answers',
+    stackexchangeGetAnswers,
+    () => runToolContract(stackexchangeGetAnswers, { answerIdsOrUrls: [70974264] }),
+  ],
+  [
+    'stackexchange_find_users',
+    stackexchangeFindUsers,
+    () => runToolContract(stackexchangeFindUsers, { name: 'Jon Skeet' }),
+  ],
   [
     'stackexchange_get_top_answerers',
     stackexchangeGetTopAnswerers,

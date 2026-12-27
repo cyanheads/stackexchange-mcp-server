@@ -10,6 +10,7 @@ import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { stackexchangeListSites } from '@/mcp-server/tools/definitions/stackexchange-list-sites.tool.js';
 import { stackexchangeSearchQuestions } from '@/mcp-server/tools/definitions/stackexchange-search-questions.tool.js';
+import { stackExchangeMethod } from '@/services/stackexchange/stackexchange-pacer.js';
 import {
   getStackExchangeService,
   initStackExchangeService,
@@ -53,6 +54,19 @@ afterEach(() => {
 });
 
 describe('upstream pacing', () => {
+  it.each([
+    ['/tags/c%2B%2B/info', '/tags/js;typescript/info', '/tags/{tags}/info'],
+    [
+      '/users/10/tags/java/top-answers',
+      '/users/11/tags/c%23/top-answers',
+      '/users/{ids}/tags/{tags}/top-answers',
+    ],
+  ])('shares a method cooldown across parameters of %s', (a, b, method) => {
+    for (const path of [a, b])
+      expect(
+        stackExchangeMethod(`https://api.stackexchange.com/2.3${path}?site=stackoverflow`),
+      ).toBe(method);
+  });
   it('reports a backoff past the deadline as throttled on both response surfaces', async () => {
     vi.useFakeTimers();
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => response(120));
@@ -254,6 +268,100 @@ const track = <T>(promise: Promise<T>) => {
   return { done, outcome };
 };
 
+describe('optional tag verification', () => {
+  const opts = { site: 'stackoverflow', query: '', tags: ['js'] };
+  it.each(['lookup', 'canonical page'])(
+    'releases dispatch after two seconds including the %s body',
+    async (stage) => {
+      vi.useFakeTimers();
+      const service = makeService();
+      const caller = new AbortController();
+      const fetch = stubFetch().mockResolvedValueOnce(response());
+      if (stage === 'canonical page')
+        fetch.mockImplementationOnce(async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1500));
+          return Response.json({
+            items: [{ name: 'javascript' }],
+            has_more: false,
+            quota_remaining: 99,
+            quota_max: 300,
+          });
+        });
+      const aborted = vi.fn();
+      fetch
+        .mockImplementationOnce(
+          async (_, init) =>
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  init?.signal?.addEventListener(
+                    'abort',
+                    () => {
+                      aborted();
+                      controller.error(init.signal?.reason);
+                    },
+                    { once: true },
+                  );
+                },
+              }),
+            ),
+        )
+        .mockResolvedValueOnce(response());
+      const ctx = createMockContext({ signal: caller.signal });
+      const first = track(service.searchQuestions(opts, ctx));
+      await vi.advanceTimersByTimeAsync(1999);
+      const next = track(service.getSites(ctx));
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(next.outcome.settledAt).toBeUndefined();
+        expect(aborted).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(aborted).toHaveBeenCalledOnce();
+        expect(first.outcome.value).toMatchObject({
+          questions: [],
+          quotaRemaining: stage === 'lookup' ? 100 : 99,
+          tagNotice: expect.stringContaining('Could not verify'),
+        });
+        expect(next.outcome.value?.sites).toEqual([]);
+      } finally {
+        caller.abort();
+        await Promise.all([first.done, next.done]);
+        service.dispose();
+      }
+    },
+  );
+
+  it('propagates caller cancellation during a tag lookup', async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const fetch = stubFetch()
+      .mockResolvedValueOnce(response())
+      .mockImplementationOnce(hangUntilAborted);
+    const call = track(
+      makeService().searchQuestions(opts, createMockContext({ signal: caller.signal })),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    caller.abort();
+    await call.done;
+    expect(call.outcome.error?.code).toBe(JsonRpcErrorCode.RequestCancelled);
+  });
+
+  it('preserves the stated delay and the global throttle after a diagnostic 429', async () => {
+    vi.useFakeTimers();
+    const fetch = stubFetch()
+      .mockResolvedValueOnce(response())
+      .mockResolvedValueOnce(tooManyRequests('90'));
+    const service = makeService();
+    const first = await service.searchQuestions(opts, createMockContext());
+    expect(first.tagNotice).toContain('Retry in 90 seconds');
+    await expect(service.getSites(createMockContext())).rejects.toMatchObject({
+      data: { reason: 'throttled', retryAfter: 90 },
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('throttle classification and deadline-checked waits', () => {
   it.each([
     ['HTTP 429', () => tooManyRequests('120')],
@@ -339,7 +447,8 @@ describe('throttle classification and deadline-checked waits', () => {
       .mockImplementationOnce(async () => response(120))
       .mockImplementationOnce(async () => response());
     const service = makeService();
-    await service.getTagFaq({ tag: 'c#', site: 'stackoverflow' }, createMockContext());
+    // A later page needs no first-page tag verification.
+    await service.getTagFaq({ tag: 'c#', site: 'stackoverflow', page: 3 }, createMockContext());
     await expect(
       service.getTagFaq({ tag: 'c++', site: 'stackoverflow', page: 2 }, createMockContext()),
     ).rejects.toMatchObject({ data: { reason: 'throttled', retryAfter: 120 } });
@@ -414,6 +523,28 @@ describe('throttle classification and deadline-checked waits', () => {
     [
       'a throttle_violation envelope',
       () => seEnvelope('throttle_violation', 502, THROTTLE_MESSAGE),
+      JsonRpcErrorCode.RateLimited,
+      { reason: 'throttled', retryAfter: 83_980 },
+      1,
+    ],
+    [
+      'a throttle_violation without a message interval using the header',
+      () => {
+        const response = seEnvelope('throttle_violation', 502, 'slow down');
+        response.headers.set('Retry-After', '75');
+        return response;
+      },
+      JsonRpcErrorCode.RateLimited,
+      { reason: 'throttled', retryAfter: 75 },
+      1,
+    ],
+    [
+      'a throttle_violation with a more specific message interval',
+      () => {
+        const response = seEnvelope('throttle_violation', 502, THROTTLE_MESSAGE);
+        response.headers.set('Retry-After', '75');
+        return response;
+      },
       JsonRpcErrorCode.RateLimited,
       { reason: 'throttled', retryAfter: 83_980 },
       1,

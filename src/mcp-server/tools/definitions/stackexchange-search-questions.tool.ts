@@ -7,7 +7,61 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getStackExchangeService } from '@/services/stackexchange/stackexchange-service.js';
+import { POST_ATTRIBUTION } from '../attribution.js';
+import { clampPageSize } from '../page-size.js';
 import { questionRow, questionStats } from '../question-stats.js';
+import { normalizeSite } from '../site-input.js';
+
+/** Stack Overflow's documented search forms. The API accepts free text, so only advise. */
+function suspectOperator(term: string): boolean {
+  const colon = term.indexOf(':');
+  if (colon < 0) return false;
+  const key = term.slice(0, colon).toLowerCase();
+  const value = term.slice(colon + 1).toLowerCase();
+  switch (key) {
+    case 'is':
+    case 'isanswered':
+      return true;
+    case 'closed':
+    case 'hasaccepted':
+      return !/^(?:yes|no|true|false|1|0)$/.test(value);
+    case 'user':
+      return !/^(?:me|mine|-?\d+)$/.test(value);
+    case 'created':
+    case 'lastactive':
+    case 'views':
+    case 'answers':
+    case 'score': {
+      if (!value || value === '..') return true;
+      const range = value.split('..', 3);
+      if (range.length > 2) return true;
+      const date = key === 'created' || key === 'lastactive';
+      return range.some((part) => {
+        if (!part) return false;
+        if (date)
+          return !/^(?:\d+[ymd]|\d{4}(?:-(?:0?[1-9]|1[012])(?:-(?:0?[1-9]|[12]\d|3[01]))?)?)$/.test(
+            part,
+          );
+        return !/^[+-]?\d+(?:-[+-]?\d+)?$/.test(part);
+      });
+    }
+    default:
+      return false;
+  }
+}
+
+function operatorNotice(query: string) {
+  let quoted = false;
+  const terms = new Set<string>();
+  for (const [term] of query.matchAll(/\S+/gu)) {
+    if (term.includes('"')) {
+      for (const char of term) if (char === '"') quoted = !quoted;
+    } else if (!quoted && suspectOperator(term)) terms.add(term);
+  }
+  return terms.size
+    ? `Stack Exchange may ignore these terms: ${[...terms].join(', ')}.`
+    : undefined;
+}
 
 export const stackexchangeSearchQuestions = tool('stackexchange_search_questions', {
   title: 'Search Stack Exchange Questions',
@@ -22,30 +76,36 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
     query: z
       .string()
       .describe(
-        'Full-text search query (e.g. "python async generator send value"). Pass an empty string to browse with the selected sort and filters.',
+        'Search questions using text or try Stack Exchange operators such as "exact phrase", [tag], -[tag], answers:0 (zero answers), hasaccepted:no, closed:no, score:20 or views:1000 (minimum), user:ID, created:3m.. or created:2024-01-01..2024-02-01. Matching is undocumented and some terms may be ignored. Use an empty string to browse with filters. Otherwise include a letter or number.',
       ),
     site: z
       .string()
       .default('stackoverflow')
       .describe(
-        'Stack Exchange site to search — the apiSiteParameter (e.g. "stackoverflow", "superuser", "serverfault") or the site\'s domain (e.g. "serverfault.com"). Blank or omitted defaults to "stackoverflow". A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
+        'Stack Exchange site to search — the apiSiteParameter (e.g. "stackoverflow", "superuser", "serverfault"), HTTP(S) site URL or domain (e.g. "serverfault.com"). Blank or omitted defaults to "stackoverflow". A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
       ),
     tags: z
       .array(z.string().describe('A single tag to filter by (e.g. "python", "async").'))
       .optional()
       .describe(
-        'Filter results by tag. Surrounding whitespace is trimmed and blank entries are ignored.',
+        'One tag per entry. Results must match all supplied tags. Surrounding whitespace is trimmed and blank entries are ignored.',
       ),
     acceptedOnly: z
       .boolean()
       .optional()
       .describe('When true, return only questions that have an accepted answer.'),
+    unansweredOnly: z
+      .boolean()
+      .default(false)
+      .describe(
+        'List questions Stack Exchange considers unanswered, including some with answers. Requires a blank query and no acceptedOnly filter. Relevance falls back to activity.',
+      ),
     minScore: z
       .number()
       .int()
       .optional()
       .describe(
-        'Minimum question score — excludes questions with lower scores. Setting minScore orders results by score (votes), which may differ from the requested sort.',
+        'Minimum question score — excludes questions with lower scores. Setting minScore orders results by score (votes), which may differ from the requested sort. Try score:N in query for a minimum without changing sort.',
       ),
     sort: z
       .enum(['relevance', 'votes', 'activity', 'newest'])
@@ -58,9 +118,10 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       .number()
       .int()
       .min(1)
-      .max(30)
       .default(10)
-      .describe('Number of results to return (1–30, default 10).'),
+      .describe(
+        'Results per page (default 10). Values above 100 are reduced to 100 with a notice.',
+      ),
     page: z
       .number()
       .int()
@@ -68,7 +129,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       .default(1)
       .describe(
         'Page of results to return, 1-based (default 1). Page 2 with pageSize 10 returns results 11–20. ' +
-          'Each page costs one API quota unit on a recognized site (300/day without a key). Resolving a rejected display name adds requests. ' +
+          'One request per page (300/day without a key), plus display name resolution and tag checks on empty first pages. ' +
           'Without STACKEXCHANGE_API_KEY, Stack Exchange refuses any page above 25.',
       ),
   }),
@@ -96,11 +157,14 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       .describe('The 1-based page these results came from — 1 when the input omitted page.'),
     attribution: z
       .string()
-      .describe(
-        'Content license notice. Stack Exchange content is licensed under CC BY-SA 4.0 and requires attribution.',
-      ),
+      .describe('Contributor credit and guidance on licensing individual posts.'),
   }),
   enrichment: {
+    totalMatches: z
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('Matching questions reported by Stack Exchange across pages, when supplied.'),
     site: z
       .string()
       .optional()
@@ -112,10 +176,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
     truncated: z.boolean().optional().describe('True when results were capped at pageSize.'),
     shown: z.number().optional().describe('Number of results returned.'),
     cap: z.number().optional().describe('The pageSize cap applied to this request.'),
-    notice: z
-      .string()
-      .optional()
-      .describe('Actionable guidance when results are empty or filtered.'),
+    notice: z.string().optional().describe('Site, page size, paging or empty-result guidance.'),
     appliedSort: z
       .enum(['relevance', 'votes', 'activity', 'newest'])
       .describe('Sort Stack Exchange applied to these results.'),
@@ -125,6 +186,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       .describe('Present only when appliedSort differs from the requested sort; says why.'),
   },
   enrichmentTrailer: {
+    totalMatches: { label: 'Total matches' },
     site: { label: 'Site' },
     notice: { render: (value) => (value === undefined ? '' : `> ${escapeMarkdownInline(value)}`) },
     quotaRemaining: { label: 'Quota Remaining' },
@@ -137,12 +199,24 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
 
   errors: [
     {
+      reason: 'invalid_query',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A nonblank query contains no letters or numbers.',
+      recovery: 'Describe the symbols in words or pass an empty query and filter by tag.',
+    },
+    {
+      reason: 'conflicting_filters',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'unansweredOnly is combined with search text or acceptedOnly.',
+      recovery: 'Use a blank query and omit acceptedOnly, or disable unansweredOnly.',
+    },
+    {
       reason: 'invalid_site',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The provided site value is not a valid Stack Exchange network site identifier.',
       recovery:
-        'Call stackexchange_list_sites and retry with an apiSiteParameter or domain. A display name must match exactly one main site, ignoring case and whitespace differences.',
+        'Call stackexchange_list_sites and retry with an apiSiteParameter, domain or HTTP(S) site URL. A display name must match exactly one main site, ignoring case and whitespace differences.',
     },
     {
       reason: 'invalid_parameter',
@@ -150,7 +224,7 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
       code: JsonRpcErrorCode.ValidationError,
       when: 'Stack Exchange rejected a request parameter and named the field rather than reporting a bad site.',
       recovery:
-        'Correct the parameter named in the error message — tags must be exact tag names and pageSize must be 1–30.',
+        'Correct the parameter named in the error message — tags must be exact tag names and pageSize must be a positive integer.',
     },
     {
       reason: 'quota_exceeded',
@@ -204,10 +278,20 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
 
   async handler(input, ctx) {
     const svc = getStackExchangeService();
+    const { size: pageSize, notice: sizeNotice } = clampPageSize(input.pageSize, 100);
     const query = input.query.trim();
+    if (input.unansweredOnly && (query || input.acceptedOnly))
+      throw ctx.fail(
+        'conflicting_filters',
+        'unansweredOnly requires a blank query and cannot be combined with acceptedOnly.',
+      );
+    if (query && !/[\p{L}\p{N}]/u.test(query))
+      throw ctx.fail('invalid_query', 'Stack Exchange cannot search for symbols alone.');
     const tags = input.tags?.map((tag) => tag.trim()).filter(Boolean);
     const {
       questions,
+      totalMatches,
+      tagNotice,
       quotaRemaining,
       quotaMax,
       hasMore,
@@ -217,45 +301,50 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
     } = await svc.searchQuestions(
       {
         query,
-        site: input.site.trim() || 'stackoverflow',
+        ...(input.unansweredOnly && { unansweredOnly: true }),
+        site: normalizeSite(input.site) ?? 'stackoverflow',
         ...(tags?.length ? { tags } : {}),
         ...(input.acceptedOnly !== undefined ? { acceptedOnly: input.acceptedOnly } : {}),
         ...(input.minScore !== undefined ? { minScore: input.minScore } : {}),
         sort: input.sort,
-        pageSize: input.pageSize,
+        pageSize,
         page: input.page,
       },
       ctx,
     );
 
-    // minScore is the only override: Stack Exchange's `min` bounds the active
-    // sort field, and votes is its only score sort.
     ctx.enrich({
+      ...(totalMatches !== undefined && { totalMatches }),
       ...(siteNotice && { site }),
       quotaRemaining,
       quotaMax,
       appliedSort,
       ...(appliedSort !== input.sort
         ? {
-            sortOverrideReason: `minScore filters on score, which Stack Exchange applies only under the votes sort, so results are ordered by votes instead of "${input.sort}".`,
+            sortOverrideReason:
+              appliedSort === 'activity'
+                ? 'Unanswered questions have no relevance order, so results are ordered by activity.'
+                : `minScore filters on score, which Stack Exchange applies only under the votes sort, so results are ordered by votes instead of "${input.sort}".`,
           }
         : {}),
     });
 
     const browseNotice = [
+      sizeNotice,
+      tagNotice,
+      operatorNotice(query),
       siteNotice,
       !query && !tags?.length ? 'No query or tag filter was applied.' : '',
     ]
       .filter(Boolean)
       .join(' ');
     // Truncation and the browse notice share the same enrichment field.
-    if (questions.length >= input.pageSize && hasMore) {
-      ctx.enrich.truncated({
-        shown: questions.length,
-        cap: input.pageSize,
-        guidance: `${browseNotice ? `${browseNotice} ` : ''}Showing page ${input.page}; Stack Exchange has more results. Request page ${input.page + 1} with the same query and pageSize to continue — one API quota unit per page${siteNotice ? ` with site "${site}"` : ''}.`,
-      });
-    } else if (questions.length === 0) {
+    if (hasMore) {
+      const guidance = `${browseNotice ? `${browseNotice} ` : ''}Showing page ${input.page}${totalMatches === undefined ? '' : ` (${totalMatches} total matches)`}; Stack Exchange has more results. Request page ${input.page + 1} with the same query and pageSize to continue — one API quota unit per page${siteNotice ? ` with site "${site}"` : ''}.`;
+      if (questions.length >= pageSize)
+        ctx.enrich.truncated({ shown: questions.length, cap: pageSize, guidance });
+      else ctx.enrich.notice(guidance);
+    } else if (questions.length === 0 && !tagNotice) {
       const scope = query ? ` for "${query}"` : tags?.length ? ' for the tagged questions' : '';
       const emptyNotice =
         input.page > 1
@@ -278,16 +367,16 @@ export const stackexchangeSearchQuestions = tool('stackexchange_search_questions
     return {
       questions,
       page: input.page,
-      attribution:
-        'Stack Exchange Network — content licensed under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)',
+      attribution: POST_ATTRIBUTION,
     };
   },
 
   format: (result) => {
-    if (result.questions.length === 0) {
-      return [{ type: 'text', text: `No questions found (page ${result.page}).` }];
-    }
-    const lines: string[] = [`**Page ${result.page}**\n`];
+    const lines = [
+      result.questions.length
+        ? `**Page ${result.page}**\n`
+        : `No questions found (page ${result.page}).\n`,
+    ];
     for (const q of result.questions) {
       lines.push(`## ${escapeMarkdownInline(q.title)}`);
       lines.push(questionStats(q));

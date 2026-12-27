@@ -7,6 +7,10 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getStackExchangeService } from '@/services/stackexchange/stackexchange-service.js';
+import { validTag } from '@/services/stackexchange/tag.js';
+import { answerSummary, formatAnswerSummary } from '../answer-summary.js';
+import { clampPageSize } from '../page-size.js';
+import { normalizeSite } from '../site-input.js';
 
 /**
  * Largest user ID Stack Exchange accepts. IDs are 32-bit signed integers —
@@ -18,10 +22,7 @@ const MAX_USER_ID = 2_147_483_647;
 export const stackexchangeGetUser = tool('stackexchange_get_user', {
   title: 'Get Stack Exchange User Profile',
   description:
-    'Fetch a Stack Exchange user profile by numeric user ID: reputation, badge counts, answer and question counts, ' +
-    'account and last-access dates, and top tags by answer score. Useful for credibility context on an answer author — ' +
-    'pass the authorUserId from any question or answer in stackexchange_get_thread output. ' +
-    'Returns profile fields plus up to 10 top tags by answer score.',
+    'Fetch a Stack Exchange profile, reputation, badges, post counts, account dates and up to 10 top tags by answer score. Include a tag to see the highest-scoring answers in that tag. Pass an answer link to stackexchange_get_thread for the discussion.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -32,13 +33,24 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       .number()
       .int()
       .describe(
-        'Numeric user ID (at most 2147483647) — use the authorUserId field from a question or answer in stackexchange_get_thread output.',
+        'Site user ID (at most 2147483647) from stackexchange_find_users, stackexchange_get_top_answerers or an authorUserId from stackexchange_get_thread. Use the same site.',
       ),
+    tag: z
+      .string()
+      .optional()
+      .describe(
+        'One tag, such as python-polars, to include the highest-scoring answers from this user.',
+      ),
+    answersLimit: z
+      .int()
+      .positive()
+      .default(10)
+      .describe('Answers to include when tag is set (default 10, capped at 30).'),
     site: z
       .string()
       .default('stackoverflow')
       .describe(
-        'Stack Exchange site the user ID belongs to — the apiSiteParameter (e.g. "stackoverflow", "superuser") or the site\'s domain (e.g. "superuser.com"). User IDs are per-site, so pass the site of the thread the authorUserId came from. Blank or omitted defaults to "stackoverflow". A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
+        'Stack Exchange site the user ID belongs to — the apiSiteParameter (e.g. "stackoverflow", "superuser"), HTTP(S) site URL or domain (e.g. "superuser.com"). User IDs are per-site, so pass the site of the thread the authorUserId came from. Blank or omitted defaults to "stackoverflow". A unique main site display name (e.g. "Ask Ubuntu") also works, ignoring case and whitespace differences. Call stackexchange_list_sites to discover valid values.',
       ),
   }),
   output: z.object({
@@ -76,6 +88,12 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       .describe(
         'ISO 8601 timestamp of the last time the user accessed the site — a stale value means the author is unlikely to respond.',
       ),
+    topAnswers: z
+      .array(answerSummary.describe('One answer with its parent question.'))
+      .optional()
+      .describe(
+        'Highest-scoring answers verified against the requested tag. Omitted without a tag or when membership cannot be established.',
+      ),
     topTags: z
       .array(
         z
@@ -91,17 +109,25 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       ),
   }),
   enrichment: {
+    hasMore: z
+      .boolean()
+      .optional()
+      .describe('Whether a higher answersLimit would reveal additional verified matches.'),
     site: z
       .string()
       .optional()
       .describe('Effective apiSiteParameter when a display name was resolved.'),
-    notice: z.string().optional().describe('Display name and the site selected for it.'),
+    notice: z
+      .string()
+      .optional()
+      .describe('Site and tag resolution, unverified answers and result limits.'),
     quotaRemaining: z.number().describe('Remaining API quota calls for the current day.'),
     quotaMax: z
       .number()
       .describe('Maximum API quota calls per day (300 keyless, ~10,000 with API key).'),
   },
   enrichmentTrailer: {
+    hasMore: { label: 'More matching answers' },
     site: { label: 'Site' },
     notice: { render: (value) => (value === undefined ? '' : `> ${escapeMarkdownInline(value)}`) },
     quotaRemaining: { label: 'Quota Remaining' },
@@ -109,6 +135,12 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
   },
 
   errors: [
+    {
+      reason: 'invalid_tag',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The tag is blank, a list or an invalid tag path.',
+      recovery: 'Pass one tag such as python-polars, or omit tag for a profile only.',
+    },
     {
       reason: 'user_not_found',
       thrownBy: 'service',
@@ -130,7 +162,7 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The provided site value is not a valid Stack Exchange network site identifier.',
       recovery:
-        'Call stackexchange_list_sites and retry with an apiSiteParameter or domain. A display name must match exactly one main site, ignoring case and whitespace differences.',
+        'Call stackexchange_list_sites and retry with an apiSiteParameter, domain or HTTP(S) site URL. A display name must match exactly one main site, ignoring case and whitespace differences.',
     },
     {
       reason: 'invalid_parameter',
@@ -193,17 +225,39 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       );
     }
 
-    const site = input.site.trim() || 'stackoverflow';
+    const site = normalizeSite(input.site) ?? 'stackoverflow';
+    const tag = input.tag?.trim().toLowerCase();
+    if (tag !== undefined && !validTag(tag))
+      throw ctx.fail('invalid_tag', 'Expected a single nonblank tag.');
     const svc = getStackExchangeService();
-    const { user, quotaRemaining, quotaMax, siteUsed, siteNotice } = await svc.getUser(
-      { userId: input.userId, site },
+    const { user, answers, quotaRemaining, quotaMax, siteUsed, siteNotice } = await svc.getUser(
+      { userId: input.userId, site, ...(tag && { tag }) },
       ctx,
     );
 
+    const notices = siteNotice ? [siteNotice] : [];
+    let topAnswers: z.infer<typeof answerSummary>[] | undefined;
+    if (answers) {
+      const { size, notice } = clampPageSize(input.answersLimit, 30, 'answersLimit');
+      if (notice) notices.push(notice);
+      const { matches, unknownCount, canonicalTag } = answers;
+      if (canonicalTag) notices.push(`Resolved tag "${tag}" to "${canonicalTag}".`);
+      if (unknownCount)
+        notices.push(
+          `Stack Exchange omitted tags for ${unknownCount} answers. Their membership in "${tag}" is unknown.`,
+        );
+      if (matches.length || !unknownCount) topAnswers = matches.slice(0, size);
+      if (!matches.length && !unknownCount)
+        notices.push(`No matching answers returned for user ${user.userId} in tag "${tag}".`);
+      if (matches.length > size)
+        notices.push(`Set answersLimit to ${matches.length} to see all returned matches.`);
+    }
     ctx.enrich({
       quotaRemaining,
       quotaMax,
-      ...(siteNotice && { site: siteUsed, notice: siteNotice }),
+      ...(siteNotice && { site: siteUsed }),
+      ...(answers && topAnswers && { hasMore: answers.matches.length > topAnswers.length }),
+      ...(notices.length && { notice: notices.join(' ') }),
     });
 
     ctx.log.info('Fetched SE user', {
@@ -212,7 +266,7 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       site: siteUsed,
     });
 
-    return user;
+    return { ...user, ...(topAnswers && { topAnswers }) };
   },
 
   format: (result) => {
@@ -255,6 +309,10 @@ export const stackexchangeGetUser = tool('stackexchange_get_user', {
       lines.push('\n*No top tags by answer score.*');
     }
 
+    if (result.topAnswers?.length) {
+      lines.push('\n### Top Answers');
+      for (const answer of result.topAnswers) lines.push(`- ${formatAnswerSummary(answer)}`);
+    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });
