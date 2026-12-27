@@ -1,6 +1,6 @@
 # stackexchange-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 04:39:30
+Generated on: 2026-12-27 15:27:07
 
 ```text
 stackexchange-mcp-server/
@@ -139,7 +139,6 @@ stackexchange-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -156,6 +155,8 @@ stackexchange-mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── index.ts
+│   │       │   ├── stackexchange-find-users.tool.ts
+│   │       │   ├── stackexchange-get-answers.tool.ts
 │   │       │   ├── stackexchange-get-post-revisions.tool.ts
 │   │       │   ├── stackexchange-get-tag-faq.tool.ts
 │   │       │   ├── stackexchange-get-thread.tool.ts
@@ -163,16 +164,22 @@ stackexchange-mcp-server/
 │   │       │   ├── stackexchange-get-user.tool.ts
 │   │       │   ├── stackexchange-list-sites.tool.ts
 │   │       │   └── stackexchange-search-questions.tool.ts
+│   │       ├── answer-summary.ts
+│   │       ├── attribution.ts
+│   │       ├── page-size.ts
 │   │       ├── post-reference.ts
 │   │       ├── question-closure.ts
 │   │       ├── question-stats.ts
-│   │       └── revision-target.ts
+│   │       ├── revision-target.ts
+│   │       └── site-input.ts
 │   ├── services/
 │   │   └── stackexchange/
+│   │       ├── answer-row.ts
 │   │       ├── html-normalizer.ts
 │   │       ├── post-revision.ts
 │   │       ├── stackexchange-pacer.ts
 │   │       ├── stackexchange-service.ts
+│   │       ├── tag.ts
 │   │       ├── top-answerer.ts
 │   │       └── types.ts
 │   └── index.ts
@@ -184,11 +191,14 @@ stackexchange-mcp-server/
 │   │       ├── html-normalizer.test.ts
 │   │       ├── pacing.test.ts
 │   │       ├── site-resolution.test.ts
-│   │       └── stackexchange-service.test.ts
+│   │       ├── stackexchange-service.test.ts
+│   │       └── tagged-answers.test.ts
 │   ├── tools/
 │   │   ├── error-contract.wire.test.ts
 │   │   ├── inline-markdown.contract.test.ts
 │   │   ├── question-closure.contract.test.ts
+│   │   ├── stackexchange-find-users.tool.test.ts
+│   │   ├── stackexchange-get-answers.tool.test.ts
 │   │   ├── stackexchange-get-post-revisions.tool.test.ts
 │   │   ├── stackexchange-get-tag-faq.tool.test.ts
 │   │   ├── stackexchange-get-thread.tool.test.ts

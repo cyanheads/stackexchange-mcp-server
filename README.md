@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/stackexchange-mcp-server</h1>
-  <p><b>Search Stack Exchange questions, read Q&A threads and post revisions as Markdown, browse tag FAQs, find top answerers and look up profiles. STDIO or Streamable HTTP.</b>
-  <div>7 Tools</div>
+  <p><b>Search Stack Exchange questions and FAQs, read threads, answers and revisions as Markdown, and find users and their top answers. STDIO or Streamable HTTP.</b>
+  <div>9 Tools</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.3.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/stackexchange-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/stackexchange-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/stackexchange-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.3.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/stackexchange-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/stackexchange-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/stackexchange-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,91 +29,102 @@
 
 ## Overview
 
-Search Stack Overflow and the wider Stack Exchange network, from Super User and Server Fault to Unix & Linux. Read a thread, trace who changed an answer, or find the top answerers for a tag.
+Search Stack Overflow or another Stack Exchange site. Read accepted answers in a batch, compare answers and comments in a thread, or trace a post’s edit history.
 
-Use a site parameter (`askubuntu`) or domain (`askubuntu.com`) to avoid a catalog lookup. If Stack Exchange rejects a supplied site, the server tries one exact main-site display name match (`Ask Ubuntu`), ignoring case and whitespace differences. A notice identifies the substitution. Ambiguous names return `invalid_site` with the matching site parameters.
+Use a site parameter (`askubuntu`), domain or HTTP(S) URL as `site`. The server keeps only the hostname from a site URL. Bare IDs default to Stack Overflow. If Stack Exchange rejects a display name, the server tries an exact main-site match, ignoring case and whitespace differences. Reuse the site parameter in the notice. Ambiguous names return `invalid_site` with the matching parameters.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `stackexchange_search_questions` | Search questions across a Stack Exchange site with full-text query, tag filters, score threshold, and sort order |
-| `stackexchange_get_thread` | Read a question or answer link, follow duplicate targets, and page through answers and comments |
-| `stackexchange_get_post_revisions` | Trace changes to questions and answers, including editors, comments and optional Markdown bodies |
-| `stackexchange_get_tag_faq` | Fetch a tag's frequently asked questions — Stack Exchange's own selection, in its order rather than by score |
-| `stackexchange_get_top_answerers` | Find a tag’s top answerers by answer score over the last 30 days or all time |
-| `stackexchange_get_user` | Fetch a user profile by ID: reputation, badge counts, top tags by answer score, and account metadata |
-| `stackexchange_list_sites` | Find a community by name, site parameter, or audience. Add `meta` to include meta sites |
+| `stackexchange_search_questions` | Search by text and tags or browse unanswered questions |
+| `stackexchange_get_thread` | Read a question with paged answers and optional comments |
+| `stackexchange_get_answers` | Read answer bodies in a batch without fetching parent threads |
+| `stackexchange_get_post_revisions` | Trace edits, rollbacks and vote events on questions and answers |
+| `stackexchange_get_tag_faq` | Browse a tag’s frequently asked questions in Stack Exchange’s order |
+| `stackexchange_get_top_answerers` | Find a tag’s top answerers by answer score |
+| `stackexchange_find_users` | Find candidate profiles by display name |
+| `stackexchange_get_user` | Read a profile, top tags and optionally the user’s top answers in one tag |
+| `stackexchange_list_sites` | Find a community by name, site parameter or audience |
 
 ### Agent skill
 
-[`skills/stackexchange-guide`](./skills/stackexchange-guide/SKILL.md) covers what the tool schemas don't: why IDs never carry across sites and which site a URL or ID is read from, search syntax for error messages and tags, choosing which answer to quote, and what each call costs against the daily quota. Plugin installs (Claude Code, Codex) and the Claude Desktop bundle load it from the package, and MCP clients that support the Skills extension read it from the server through `skills/list`.
+The [Stack Exchange guide](./skills/stackexchange-guide/SKILL.md) covers search syntax, choosing and citing answers, site-specific IDs and request costs. It ships with the plugins and Claude Desktop bundle. MCP clients with the Skills extension can discover it through `skills/list`.
 
 ---
 
 ## Capability reference
 
-Request counts assume a recognized site and no retries. Resolving a rejected display name adds a catalog walk unless cached, then a retry on a unique match. Reuse the site parameter from the notice on later calls.
+Search, tag FAQs and revisions default to 10 results per page, with a maximum of 100. Larger positive sizes are reduced with a notice. Keep the same page size when paging. Stack Exchange requires `STACKEXCHANGE_API_KEY` beyond API page 25.
+
+Search and FAQ results include scores, answer counts and tags. Check `acceptedAnswerId` for acceptance, since a positive-scoring answer alone can set `isAnswered`. When available, `totalMatches` reports the upstream count even on an empty page. Follow continuation notices to page.
 
 ### `stackexchange_search_questions` <sub>tool</sub>
 
-- Full-text query with optional tag filters, minimum score threshold, and accepted-only filter; sort by relevance (default), votes, activity, or newest
-- Up to 30 results per page (default 10); `page` for more — each page costs one API quota unit, and paging past 25 requires `STACKEXCHANGE_API_KEY`
-- Returns question IDs, scores, answer counts, tags and short excerpts. Search and FAQ rows include `viewCount` and `acceptedAnswerId` when available. A positive-scoring answer can make `isAnswered` true without an accepted answer. Closed questions also carry the reported reason and date. A blank query browses the site with any supplied tags or other filters.
-- Quota remaining and max surfaced via enrichment on every response
-- Every response reports `appliedSort`, the order Stack Exchange actually used; `minScore` forces `votes`, and `sortOverrideReason` says so whenever that replaces the requested `sort`
+- Pass a full-text `query` or `""` to browse. Use one tag per `tags` entry and `acceptedOnly: true` for accepted answers.
+- Try `answers:0` for zero answers. For the site’s unanswered list, which can include questions with answers, pass `{"query":"","unansweredOnly":true}` without `acceptedOnly: true`.
+- Sort by `relevance` (default), `votes`, `activity` or `newest`. Unanswered browsing substitutes `activity` for relevance, and `minScore` always forces votes. Check `appliedSort` and `sortOverrideReason`.
+- Try `score:20` in the query for a minimum score while keeping relevance order. Stack Exchange can ignore operators. Symbol-only queries return `invalid_query`.
 
 ---
 
 ### `stackexchange_get_thread` <sub>tool</sub>
 
-- Accepts a numeric question ID, a `/questions/` URL, or a `/q/` or `/a/` Share link. `answersPage` selects a vote-ranked page of `maxAnswers` answers (1–100, default 10). Page 1 also includes the accepted answer when available. Answer links include their target when available.
-- A URL is read from the site its host names (`unix.stackexchange.com`, `ru.stackoverflow.com`, `arqade.com`, …), so `site` applies only to a numeric ID or a hostless `/questions/` path; a `site` naming a different site than the URL is ignored, and a URL whose host is not a Stack Exchange site (a translation proxy) is read from `site` instead — either way reported as `siteConflict` on both surfaces. Such a URL sent without `site` fails as `invalid_site`
-- HTML→markdown normalization built in — code blocks, links, lists, headers, and blockquotes all converted
-- Set `includeComments` to read comments, newest first. Follow `commentsPage` with the same answer page and page size to continue. Each comment route or batch returns up to 100 comments per page.
-- Attribution (author name, profile link, score) on every answer per CC BY-SA 4.0
-- A duplicate question can carry `duplicateOf` entries with the original question IDs, titles, answer counts and any accepted answer IDs. Pass an original ID back with the same `site`.
+- Pass a question or answer ID, a `/questions/` link or a `/q/` or `/a/` Share link in `questionIdOrUrl`. The server checks a bare ID as a question first, then as an answer on a miss.
+- The URL host takes precedence over `site`. An unrecognized host needs an explicit fallback site. Check `siteConflict` to see which site supplied the thread.
+- `answersPage` selects a vote-ranked page (`maxAnswers` defaults to 10, capped at 100). A linked answer or the accepted answer on page 1 can add rows beyond that size.
+- Set `includeComments` for newest-first pages of up to 100 comments per question or answer batch. Advance `commentsPage` with the same link, answer page and size.
+- Follow `duplicateOf` IDs on the same site. For migrations, open `migratedTo.link` on the destination site.
+
+---
+
+### `stackexchange_get_answers` <sub>tool</sub>
+
+- Pass a nonempty `answerIdsOrUrls` array of answer IDs, `/a/` links or full answer permalinks from one site. One request reads the first 100 distinct IDs in input order.
+- Request `deferredIds` separately on the same site. Only complete responses establish `notFoundIds`. Check whether those IDs identify questions instead.
 
 ---
 
 ### `stackexchange_get_post_revisions` <sub>tool</sub>
 
-- Pass one question or answer ID or URL in `postIdOrUrl`, or an array of up to 100 on one site. Use a single URL host per batch.
-- The newest revisions across all requested posts come first. Follow `hasMore` with the next `page` and keep `pageSize` fixed (1–30, default 10).
-- Set `includeBodies` to read `bodyMarkdown` when available. Compare rows for the same `postId` that carry a body. A title edit or vote event can have none.
+- Pass a question or answer ID or URL in `postIdOrUrl`, or up to 100 references on one site. Follow `hasMore` for earlier events across all posts.
+- Compare `previousTitle` and `previousTags` with current values where available. Check `isRollback` for reported rollbacks.
+- Set `includeBodies` to compare `bodyMarkdown` across revisions of the same `postId`. A vote or title edit may have no body.
 
 ---
 
 ### `stackexchange_get_tag_faq` <sub>tool</sub>
 
-- A tag's frequently asked questions — maps to `/tags/{tag}/faq`, Stack Exchange's own selection, returned in its order and not sorted by score
-- Up to 30 results per page (default 10); `page` for more — each page costs one API quota unit, and paging past 25 requires `STACKEXCHANGE_API_KEY`
-- Returns question IDs, views, accepted answer IDs and closure details when available. Pass a `questionId` to `stackexchange_get_thread` for the body and answers. A blank tag, `.` or `..` returns `invalid_tag`.
-- Quota remaining and max surfaced via enrichment on every response
+- Pass a single `tag`. Compare scores yourself, then use `questionId` to open a thread or `acceptedAnswerId` to read an answer.
 
 ---
 
 ### `stackexchange_get_top_answerers` <sub>tool</sub>
 
-- Set `tag` and choose `period` of `all_time` (default) or `month` (last 30 days). Stack Exchange ranks up to 20 users by answer score. Each row can also report the answer count.
-- Use `pageSize` from 1 to 20 (default 10) and increment `page` while `hasMore` is true. Pass a returned `userId` to `stackexchange_get_user` on the same site.
+- Set `period` to `all_time` (default) or `month` (last 30 days) for one tag. Stack Exchange ranks up to 20 users by answer score.
+- `pageSize` defaults to 10 and caps at 20. Increment `page` while `hasMore` is true.
+
+---
+
+### `stackexchange_find_users` <sub>tool</sub>
+
+- Pass a nonblank `name` for up to 10 substring matches by reputation. Names can repeat or change. Compare profile links before choosing a `userId`.
 
 ---
 
 ### `stackexchange_get_user` <sub>tool</sub>
 
-- `userId` must be at most 2,147,483,647 (32-bit) — typically the `authorUserId` from `stackexchange_get_thread` output
-- Fetches the profile and top tags in two upstream API calls
-- Returns reputation, badge counts (gold/silver/bronze), location, website, answer/question counts, and up to 10 top tags by answer score (empty array for users with no answers)
-- An unknown user ID returns a typed `user_not_found` error — Stack Exchange answers HTTP 200 with empty results rather than 404
+- Pass a site-specific `userId` (maximum 2,147,483,647). Two requests return the profile and up to 10 top tags by answer score.
+- Add one `tag` for verified `topAnswers` summaries (`answersLimit` defaults to 10, capped at 30). This adds one request. The server may also check the tag and retry with its canonical name. Missing tags leave membership unknown.
+- Increase `answersLimit` when `hasMore` is true. Pass an answer link to `stackexchange_get_thread` for the discussion.
 
 ---
 
 ### `stackexchange_list_sites` <sub>tool</sub>
 
-- Fetches every site in the Stack Exchange network, walking pages of 100 up to a 10-page cap; an enrichment notice flags a partial list if the network still has more
-- Filter tokens match across name, `apiSiteParameter`, and audience. A standalone `meta` token includes meta sites alongside matching main sites. With `meta` alone, the response includes every fetched site.
-- Returns the `apiSiteParameter` value (e.g. `stackoverflow`, `superuser`, `serverfault`) that every other tool's `site` parameter accepts; the site's domain (e.g. `serverfault.com`) works there too
+- All words in `filter` must match across site name, parameter or audience. Unicode letters and digits work. Add the standalone word `meta` to include discussion sites.
+- `limit` defaults to 25 and caps at 1,000. Pass `nextOffset` as `offset` with the same filter. `totalCount` counts this page and `totalMatches` counts all matches in the fetched catalog.
+- Discovery and display-name resolution share a one-hour cache of complete catalogs. Cached pages cost no requests and report the server’s latest observed quota. A partial-catalog notice limits counts to fetched sites.
 
 ---
 
@@ -121,20 +132,11 @@ Request counts assume a recognized site and no retries. Resolving a rejected dis
 
 Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): stdio and Streamable HTTP transports, pluggable auth (`none` / `jwt` / `oauth`), swappable storage (`in-memory`, `filesystem`, `Supabase`, `Cloudflare KV/R2/D1`), structured logging with optional OpenTelemetry tracing.
 
-Stack Exchange-specific:
-
-- HTML→markdown conversion preserves code blocks, tables, links, images, and nested lists
-- The shared queue dispatches one upstream request at a time. Successful-response backoffs hold the same API method across sites and arguments. HTTP 429 and `throttle_violation` hold all methods. Each operation has a 50-second budget and reports `retryAfter` when a wait cannot fit.
-- Successful results report `quotaRemaining` and `quotaMax`. An hours-long IP throttle can indicate exhausted daily quota. Honor `retryAfter` before retrying.
-- Typed error contracts include `invalid_tag`, `invalid_post`, `mixed_sites`, `invalid_site`, `invalid_parameter`, `invalid_api_key`, `invalid_id_or_url`, `invalid_user_id`, `question_not_found`, `answer_not_found`, `user_not_found`, `paging_depth_limit`, `quota_exceeded`, `throttled`, `pacer_shed`, and `upstream_unavailable`.
-- Optional `STACKEXCHANGE_API_KEY` lifts the per-IP quota from ~300/day to ~10,000/day with no OAuth required
-
-Agent-friendly output:
-
-- Each successful response includes the remaining daily request quota.
-- When present on an answer page, the accepted answer appears first. The remaining answers follow by score.
-- Answers include author attribution when Stack Exchange supplies it.
-- Missing questions and users return `question_not_found` and `user_not_found` even when Stack Exchange answers with HTTP 200 and an empty list.
+- Markdown preserves code indentation, nested lists, tables and links. Credit each contributor and check each item’s `contentLicense` when supplied. Licenses can differ within a thread.
+- Empty first pages for explicit tags in search, FAQs and rankings can cost extra tag lookups and one retry for confirmed synonyms. Check notices for unknown tags and use canonical replacements on later pages.
+- Successful results report `quotaRemaining` and `quotaMax`. A rejected display name adds a catalog lookup unless cached, then a retry on a unique match.
+- The shared queue dispatches one request at a time. A successful response’s backoff holds that method across sites. HTTP 429 and `throttle_violation` hold all methods.
+- On `throttled` or `pacer_shed`, wait `retryAfter` seconds. A long IP throttle can signal exhausted daily quota. See [error contracts](./docs/design.md#tool-error-contracts) for recovery by reason.
 
 ---
 
@@ -201,7 +203,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Building from source requires [Bun v1.5.0](https://bun.sh/) or higher. The built server also runs on Node.js v24+.
 
 - **Clone and install:**
 
