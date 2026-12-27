@@ -1,9 +1,9 @@
 # Developer Protocol
 
 **Server:** stackexchange-mcp-server
-**Version:** 0.2.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
+**Version:** 0.3.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` 2.6.0
 **Zod:** ^4.6.7
 
@@ -46,57 +46,20 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ### Tool
 
-```ts
-import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { getStackExchangeService } from '@/services/stackexchange/stackexchange-service.js';
+Use [question search](src/mcp-server/tools/definitions/stackexchange-search-questions.tool.ts) for paged result handling. Normalize the site before the service selects a route, apply the page size before fetching, and preserve site, tag and size notices alongside continuation guidance. The API’s `has_more` controls paging. An absent `total` stays absent.
 
-export const stackexchangeSearchQuestions = tool('stackexchange_search_questions', {
-  description: 'Search questions across a Stack Exchange site...',
-  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object({
-    query: z.string().describe('Full-text search query.'),
-    site: z.string().default('stackoverflow').describe('api_site_parameter value.'),
-    pageSize: z.number().int().min(1).max(30).default(10).describe('Number of results (1–30).'),
-  }),
-  output: z.object({
-    questions: z.array(z.object({
-      questionId: z.number().int().describe('Pass to stackexchange_get_thread for the full thread.'),
-      title: z.string().describe('Question title.'),
-      score: z.number().int().describe('Question score.'),
-    })).describe('Matching questions.'),
-  }),
-  enrichment: {
-    quotaRemaining: z.number().describe('Remaining API quota calls for the current day.'),
-  },
-  errors: [
-    {
-      reason: 'invalid_site',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'SE returns bad_parameter for an unknown site value.',
-      recovery: 'Call stackexchange_list_sites to discover valid site values and retry.',
-    },
-  ],
-  async handler(input, ctx) {
-    const svc = getStackExchangeService();
-    const { questions, quotaRemaining, quotaMax } = await svc.searchQuestions(
-      { query: input.query, site: input.site, pageSize: input.pageSize },
-      ctx,
-    );
-    ctx.enrich({ quotaRemaining, quotaMax });
-    ctx.log.info('Searched SE questions', { query: input.query, count: questions.length });
-    return { questions };
-  },
-  // format() populates content[] — the markdown twin of structuredContent.
-  // Different clients read different surfaces (Claude Code → structuredContent,
-  // Claude Desktop → content[]); both must carry the same data.
-  // Enforced at lint time: every field in `output` must appear in the rendered text.
-  format: (result) => [{
-    type: 'text',
-    text: result.questions.map(q => `**${q.questionId}**: ${q.title} (score: ${q.score})`).join('\n'),
-  }],
-});
+```ts
+const { size: pageSize, notice: sizeNotice } = clampPageSize(input.pageSize, 100);
+const { questions, quotaRemaining, quotaMax, totalMatches, siteNotice, tagNotice } =
+  await getStackExchangeService().getTagFaq(
+    { tag: input.tag.trim(), site: normalizeSite(input.site) ?? 'stackoverflow', pageSize, page: input.page },
+    ctx,
+  );
+ctx.enrich({ quotaRemaining, quotaMax, ...(totalMatches !== undefined && { totalMatches }) });
+const notice = [sizeNotice, siteNotice, tagNotice].filter(Boolean).join(' ');
 ```
+
+See [tag FAQ](src/mcp-server/tools/definitions/stackexchange-get-tag-faq.tool.ts) for the enclosing handler and formatter. Keep fields visible in both `structuredContent` and `content[]`, including notices on empty pages.
 
 ### Server config
 
@@ -213,20 +176,33 @@ src/
     stackexchange/
       stackexchange-service.ts          # SE API v2.3 HTTP client, backoff tracking, quota logging
       stackexchange-pacer.ts            # Shared queue and per-method backoff
+      answer-row.ts                     # Answer batches and tag membership checks
       post-revision.ts                  # Revision history normalization
+      tag.ts                            # Single-tag validation
       top-answerer.ts                   # Tag ranking normalization
-      html-normalizer.ts                # HTML→markdown converter for SE post bodies
+      html-normalizer.ts                # Stack Exchange HTML fragments to Markdown
       types.ts                          # SE API response types
   mcp-server/
-    tools/definitions/
-      stackexchange-search-questions.tool.ts
-      stackexchange-get-thread.tool.ts
-      stackexchange-get-tag-faq.tool.ts
-      stackexchange-get-post-revisions.tool.ts
-      stackexchange-get-top-answerers.tool.ts
-      stackexchange-get-user.tool.ts
-      stackexchange-list-sites.tool.ts
-      index.ts                          # tool registry
+    tools/
+      answer-summary.ts
+      attribution.ts
+      page-size.ts
+      post-reference.ts
+      question-closure.ts
+      question-stats.ts
+      revision-target.ts
+      site-input.ts
+      definitions/
+        stackexchange-search-questions.tool.ts
+        stackexchange-get-thread.tool.ts
+        stackexchange-get-answers.tool.ts
+        stackexchange-get-tag-faq.tool.ts
+        stackexchange-get-post-revisions.tool.ts
+        stackexchange-get-top-answerers.tool.ts
+        stackexchange-find-users.tool.ts
+        stackexchange-get-user.tool.ts
+        stackexchange-list-sites.tool.ts
+        index.ts                        # tool registry
 ```
 
 ---
